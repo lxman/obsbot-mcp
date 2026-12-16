@@ -403,12 +403,20 @@ device: streaming and control share one kernel-managed USB function, so pulling 
 takes both down together. That makes a libusb-based workaround incompatible with anything actually
 using the camera as a webcam at the same time, which ruled it out as a shipped default.
 
-**A kernel patch has been submitted upstream** ([`media: uvcvideo: query pan/tilt position from
+**A fix is on its way upstream.** The first attempt ([`media: uvcvideo: query pan/tilt position from
 the device on every read`](https://lore.kernel.org/linux-media/20260725212332.64927-1-jordan.mymail@gmail.com/),
-July 2026 — awaiting review, not merged). It marks `CT_PANTILT_ABSOLUTE` volatile so the driver
-queries the device on every read; verified on this hardware to track a live slew through plain
-`VIDIOC_G_CTRL`, concurrently with streaming. If it is accepted, `obsbot_gimbal_position` becomes
-live on Linux with no code changes needed here. Until it ships in a kernel near you:
+July 2026) marked `CT_PANTILT_ABSOLUTE` volatile for every device. Review showed that was broader than
+the problem: a control carrying `AUTO_UPDATE` is already re-read on every poll, and the only thing wrong
+here is that the camera's firmware clears that bit in `GET_INFO`. It was replaced by
+[`[PATCH v4 0/4] media: uvcvideo: live pan/tilt/zoom readback on OBSBOT Tiny 2 and Tail 2`](https://lore.kernel.org/linux-media/20260928215021.819064-1-jordan.mymail@gmail.com/)
+(September 2026). That series applies the driver's per-device flags table to standard controls and adds
+entries for the Tiny 2 (`3564:fef8`) and Tail 2 (`3564:fefc`), covering pan/tilt absolute, pan/tilt
+relative and zoom absolute. Patches 2–4 were merged into the uvc `for-next` tree on 2026-09-28; patch 1,
+which reports these controls as `V4L2_CTRL_FLAG_VOLATILE` to applications, is waiting on a new version.
+With the fix, `obsbot_gimbal_position` becomes live on Linux with no code changes needed here — but only
+for a camera that has an entry. **Other OBSBOT models, such as the Tiny 2 Lite (`3564:fef9`), are not
+covered** and would need their own follow-up entry, once their firmware is confirmed to have the same
+defect. Until the fix ships in a kernel near you (or on a camera without an entry):
 
 - `obsbot_gimbal_move` and `obsbot_gimbal_recenter` work normally — hardware-verified,
   repeatedly, via direct V4L2 `VIDIOC_S_CTRL` writes. Their target values are known and clamped
@@ -515,8 +523,9 @@ What has actually been exercised against hardware, and what hasn't:
   wasn't available). Single-camera use is unaffected either way.
 - **Linux gimbal position feedback is not live, and `obsbot_gimbal_move_speed` is unavailable
   there as a result.** See ["Linux gimbal position feedback is not live"](#linux-gimbal-position-feedback-is-not-live)
-  above — a kernel patch fixing this at the source [has been submitted upstream](https://lore.kernel.org/linux-media/20260725212332.64927-1-jordan.mymail@gmail.com/)
-  (July 2026, awaiting review). `obsbot_gimbal_move` and
+  above — a kernel fix for the Tiny 2 and Tail 2 [is on its way upstream](https://lore.kernel.org/linux-media/20260928215021.819064-1-jordan.mymail@gmail.com/)
+  (mostly merged into the uvc tree September 2026, not yet in a mainline release). Other models, including
+  the Tiny 2 Lite, have no entry yet. `obsbot_gimbal_move` and
   `obsbot_gimbal_recenter` are unaffected; both are hardware-verified to work normally.
   `obsbot_aim_at_pixel` **is** affected — it depends on a live pose reading to compute the aim, the
   same way `obsbot_gimbal_position` does.

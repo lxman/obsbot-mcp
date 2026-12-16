@@ -7,8 +7,10 @@ Linux, what was measured against real hardware, and the conclusion reached about
 submitting a patch to the `uvcvideo` kernel driver.
 
 **Bottom line: a patch is justified. The first draft was scrapped — it broke
-pan/tilt writes and its central justification was wrong. A corrected patch has
-since been written, compiled, and verified against hardware; see §9.**
+pan/tilt writes and its central justification was wrong. A corrected patch was
+then written and sent (see §9), but review showed the problem was narrower than
+§5 argues: what is actually landing is a per-device flags fixup for the Tiny 2
+and Tail 2, not a driver-wide change (see §10).**
 
 **Sent to `linux-media` 2026-07-25**, Message-ID
 `<20260725212332.64927-1-jordan.mymail@gmail.com>`
@@ -16,6 +18,16 @@ since been written, compiled, and verified against hardware; see §9.**
 **Under review**: first response from Ricardo Ribalda 2026-07-31 ("not
 against the idea", three questions and an alternative proposal); answered
 same day. See §9, "First review".
+
+> **Status update 2026-12-05 — read this first.** The v1 patch described in §9
+> was **withdrawn** and replaced. Sections 1–4 and 6–8 stand. §5's framing ("the
+> bug is the driver's caching, fix it for every device") did **not** survive
+> review: as Ricardo Ribalda pointed out, a control that carries `AUTO_UPDATE`
+> is already re-read on every `VIDIOC_G_EXT_CTRLS` (the rollback at the end of
+> the ioctl runs `uvc_ctrl_commit_entity()`, which clears `ctrl->loaded`), so
+> the problem reduces to this camera's firmware clearing the AUTOUPDATE bit in
+> `GET_INFO`. The fix that is landing is a per-device flags fixup, not a
+> driver-wide volatile flag. See §10.
 
 > **Update 2026-07-25.** Sections 1–4 and 7 stand as written. Section 5's
 > "what must be built first" is done (§9). Section 8 contained an error and has
@@ -724,6 +736,89 @@ Also corrected while there: the skill's "known rough edge" claiming
 `e2e.mjs` hangs and leaks the helper on the no-camera path. The `try/finally`
 now covers device selection; re-verified via the `OBSBOT_HELPER_CMD` override,
 which exits 1 cleanly with no orphan.
+
+---
+
+## 10. Outcome: the volatile patch was dropped for a per-device fixup (2026-08-14 → 09-28)
+
+Section 9 above stops at "waiting on Hans Verkuil". This is what happened next,
+from the linux-kernel archive (read 2026-12-05). It corrects §5's framing.
+
+### The review point that changed the approach
+
+Continuing the thread (18 → 27 August), Ricardo Ribalda observed that
+`VIDIOC_G_EXT_CTRLS` ends in `uvc_ctrl_rollback()` → `uvc_ctrl_commit()` →
+`uvc_ctrl_commit_entity()`, which clears `ctrl->loaded` **for AUTO_UPDATE
+controls** at the top of its loop. So on a device with correct flags every
+poll already re-queries the device, and a driver-wide volatile flag is not
+needed for the ioctl polling path. Our 27 August reply conceded this, and with
+it the claim in §8 that a firmware fix "would not be enough":
+
+> the rollback at the end of every G_EXT_CTRLS runs
+> uvc_ctrl_commit_entity(), which clears ->loaded for an AUTO_UPDATE control
+> ... My claim that "correcting the firmware would not make the position
+> observable" was wrong.
+
+What remains device-specific is that this camera's `GET_INFO` for
+`CT_PANTILT_ABSOLUTE` answers `0x03` (GET|SET, no AUTOUPDATE), so
+`uvc_ctrl_get_flags()` masks off the `UVC_CTRL_FLAG_AUTO_UPDATE` that the
+static `uvc_ctrls[]` entry sets. Restore that flag for the device and reads go
+live. Ricardo suggested a three-patch shape and we took it.
+
+### The series
+
+| Version | Date | Change |
+|---|---|---|
+| v1, 3 patches | 2026-08-28 | `[PATCH 0/3] media: uvcvideo: live pan/tilt position on the OBSBOT Tiny 2` (`20260828152557.653475-1`). Drops the volatile read buffer. |
+| v2, 3 patches | 2026-09-01/02 | Ricardo asked for the full `lsusb -v` and whether other controls benefit. We checked every control on the hardware and added `CT_PANTILT_RELATIVE` and `CT_ZOOM_ABSOLUTE`. |
+| v3, 4 patches | 2026-09-28 | Adds the Tail 2 (`3564:fefc`), which has the identical defect, as its own patch. |
+| v4, 4 patches | 2026-09-28 | Shorter commit messages (Laurent), `Assisted-by: LLM` (Ricardo). No code change. `20260928215021.819064-1`. |
+
+The four patches:
+
+1. **`report AUTO_UPDATE controls as volatile`** — surfaces
+   `V4L2_CTRL_FLAG_VOLATILE` (with `EXECUTE_ON_WRITE` where settable) to
+   userspace. Not merged; see below.
+2. **`generalise the XU flags fixup to all controls`** — renames
+   `uvc_ctrl_fixup_xu_info()` to `uvc_ctrl_fixup_flags()` and calls it from
+   `uvc_ctrl_get_flags()`, so the per-device table can correct standard
+   controls, not only extension units.
+3. **`fix up missing AUTO_UPDATE on OBSBOT Tiny 2`** — three entries for
+   `3564:fef8`: pan/tilt absolute, pan/tilt relative, zoom absolute.
+4. **`fix up missing AUTO_UPDATE on OBSBOT Tail 2`** — the same three for
+   `3564:fefc`.
+
+### Status as of 2026-09-28
+
+Hans de Goede, on the v4 cover letter:
+
+> I have merged patches 2-4 into:
+> https://gitlab.freedesktop.org/linux-media/users/uvc/-/commits/for-next/
+> For patch 1/4 lets wait for a new version and see if Laurent likes that better.
+
+So **the live-readback fix for the Tiny 2 and the Tail 2 is in the uvc
+`for-next` tree**, and patch 1 is the only part still open. Whether that tree
+has reached a mainline release was not confirmed on 2026-12-05 (lore.kernel.org
+and patchew.kernel.org both refused automated fetches); check the uvc tree or
+`git log -- drivers/media/usb/uvc/uvc_ctrl.c` before stating it either way.
+**Do not call it "merged into mainline" until that is checked.**
+
+### What this means for the project
+
+- `src/transport/linux.ts`'s comment ("uvcvideo carrying the AUTO_UPDATE fixup
+  for 3564:fef8") describes this fixup. `livePoseReads()` probes for live reads
+  by timing, so it needs no change when the fixup arrives in a kernel.
+- **Coverage is per USB ID.** The table lists `3564:fef8` and `3564:fefc` only.
+  Any other model — the Tiny 2 Lite (`3564:fef9`) in particular — is **not**
+  covered and reads cached values on every kernel until it gets its own entry.
+  Adding one is a small follow-up patch, but it needs the same evidence the
+  others had: the control's `GET_INFO` byte, a live `GET_CUR` trace, and full
+  `lsusb -v` output. That has not been gathered for the Lite. See issue #4.
+- Exposure, white balance and focus were deliberately left alone: their autos
+  work but `GET_CUR` echoes the last `SET_CUR`, so `AUTO_UPDATE` would only add
+  USB traffic.
+- OBSBOT was asked to fix the firmware on 2026-08-04 (ticket #8220); no reply
+  beyond the automatic confirmation as of 2026-09-28.
 
 ---
 

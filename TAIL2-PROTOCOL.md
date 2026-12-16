@@ -854,9 +854,10 @@ slewing (reopen while moving), but not a control surface.
   vendor selectors have not been exercised on Windows.
 - **Linux**: measured 2026-09-27 (table above). The Tail 2 has the same
   GET_INFO defect as the Tiny 2, so a stock kernel reads cached pan, tilt and
-  zoom. The uvcvideo series submitted upstream for the Tiny 2 matches
-  `3564:fef8` only; the Tail 2 needs its own `3564:fefc` entries for
-  pan/tilt absolute, pan/tilt relative and zoom absolute.
+  zoom. The v4 uvcvideo series (September 2026) carries `3564:fefc` entries for
+  pan/tilt absolute, pan/tilt relative and zoom absolute alongside the Tiny 2's;
+  they were merged into the uvc `for-next` tree on 2026-09-28 and are awaiting a
+  mainline release.
 - **macOS**: IOKit UVC stack is completely different — no reason to expect
   the cache issue, but unverified.
 
