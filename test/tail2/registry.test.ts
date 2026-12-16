@@ -228,4 +228,57 @@ describe("Tail2Registry", () => {
     await expect(reg.resolve("10:a5:62:bc:3c:bc")).resolves.toBe(upgraded);
     await expect(reg.resolve("192.168.0.132")).resolves.toBe(upgraded);
   });
+
+  it("resolves Tail 2 ADV by both wifi_mac and ble_mac across announcement and refresh()", async () => {
+    const reg = new Tail2Registry({
+      makeApi: () =>
+        ({
+          info: async () => ({
+            device_name: "Tail 2 ADV_31ff76",
+            wired_ip: "192.168.0.132",
+            wireless_ip: "192.168.236.1",
+            mac: "1c:c8:c1:31:ff:76",
+          }),
+        }) as unknown as Tail2Api,
+    });
+
+    const ann = reg.addAnnouncement({
+      mac: "1c:c8:c1:31:ff:76",
+      name: "Tail 2 ADV_31ff76",
+      hosts: ["192.168.0.132", "192.168.236.1"],
+      altMacs: ["1c:c8:c1:31:ff:77"],
+    });
+    expect(ann.mac).toBe("1c:c8:c1:31:ff:76");
+    await expect(reg.resolve("1c:c8:c1:31:ff:76")).resolves.toBe(ann);
+    await expect(reg.resolve("1c:c8:c1:31:ff:77")).resolves.toBe(ann);
+
+    const refreshed = await reg.refresh(ann);
+    expect(refreshed.mac).toBe("1c:c8:c1:31:ff:76");
+    expect(reg.list()).toHaveLength(1);
+    await expect(reg.resolve("1c:c8:c1:31:ff:77")).resolves.toBe(refreshed);
+  });
+
+  it("preserves old ble_mac as alias if refresh() upgrades primary MAC to wifi_mac", async () => {
+    const reg = new Tail2Registry({
+      makeApi: () =>
+        ({
+          info: async () => ({
+            device_name: "Tail 2 ADV_31ff76",
+            wired_ip: "192.168.0.132",
+            wireless_ip: "192.168.236.1",
+            mac: "1c:c8:c1:31:ff:76",
+          }),
+        }) as unknown as Tail2Api,
+    });
+    const entry = reg.addAnnouncement({
+      mac: "1c:c8:c1:31:ff:77",
+      name: "Tail 2 ADV_31ff76",
+      hosts: ["192.168.0.132"],
+    });
+    const upgraded = await reg.refresh(entry);
+    expect(upgraded.mac).toBe("1c:c8:c1:31:ff:76");
+    expect(reg.list()).toHaveLength(1);
+    await expect(reg.resolve("1c:c8:c1:31:ff:76")).resolves.toBe(upgraded);
+    await expect(reg.resolve("1c:c8:c1:31:ff:77")).resolves.toBe(upgraded);
+  });
 });

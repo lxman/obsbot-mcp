@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
-import { Tail2Api, Tail2HttpError } from "../../src/tail2/api.js";
+import { Tail2Api, Tail2HttpError, Tail2UnsupportedError } from "../../src/tail2/api.js";
 
 /**
  * A state-driven fake Tail 2: a real HTTP server implementing the handful of
@@ -72,6 +72,22 @@ interface FakeState {
   streamEncoder: string;
   streamResolution: string;
   streamBitrate: number;
+  /** Tail 2 ADV additions. */
+  testStatusUsageText: boolean;
+  ptzSync: boolean;
+  initialPresetId: number | null;
+  panAxisLock: boolean;
+  tiltAxisLock: boolean;
+  isoAuto: boolean;
+  shutterAuto: boolean;
+  shutterValue: number;
+  aperture: number;
+  gamma: { mode: number; lut_node_num: number; lut_node: Array<{ lut_x: number; lut_y: number }> };
+  tcDisplay: boolean;
+  tcDfMode: number;
+  tcActions: string[];
+  ptpConfig: { enable: boolean; domain: number; intf_mode: number; ms_mode: number; dbg_code: number };
+  ptpStatus: { state: number; role: number; progress: number; intf_ip: string; intf_type: number; err_code: number };
 }
 
 function makeFakeTail2(): Promise<{ api: Tail2Api; state: FakeState; close: () => Promise<void> }> {
@@ -127,6 +143,21 @@ function makeFakeTail2(): Promise<{ api: Tail2Api; state: FakeState; close: () =
     streamEncoder: "h264",
     streamResolution: "1920X1080P30",
     streamBitrate: 20.0,
+    testStatusUsageText: false,
+    ptzSync: false,
+    initialPresetId: null,
+    panAxisLock: false,
+    tiltAxisLock: false,
+    isoAuto: false,
+    shutterAuto: false,
+    shutterValue: 32,
+    aperture: 170,
+    gamma: { mode: 0, lut_node_num: 0, lut_node: [] },
+    tcDisplay: false,
+    tcDfMode: 0,
+    tcActions: [],
+    ptpConfig: { enable: false, domain: 0, intf_mode: 0, ms_mode: 0, dbg_code: 0 },
+    ptpStatus: { state: 0, role: 0, progress: 0, intf_ip: "0.0.0.0", intf_type: 0, err_code: 0 },
   };
 
   // gimbalcontrol: speeds integrate into the pose at the MEASURED rate
@@ -180,6 +211,10 @@ function makeFakeTail2(): Promise<{ api: Tail2Api; state: FakeState; close: () =
       return json(res, 200, { ratio: state.zoom });
     }
     if (req.method === "GET" && url === "/camera/test/status") {
+      if (state.testStatusUsageText) {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        return res.end("[USAGE]\n\ncommon tools: camera_tools common [OPTION...]");
+      }
       // The RM_TEST live snapshot (§13b) — only the field the client reads.
       return json(res, 200, {
         status: { sync_push: { media_status: { zoom_infos: { digital_enable: state.digitalEnable } } } },
@@ -407,7 +442,126 @@ function makeFakeTail2(): Promise<{ api: Tail2Api; state: FakeState; close: () =
         if (t && typeof b.name === "string") t.name = b.name;
         return json(res, 200, { code: 200, err_idx: 0 });
       }
+      if (b.operation === "asInitialState") {
+        state.initialPresetId = b.id;
+        return json(res, 200, { code: 200, err_idx: 0 });
+      }
       return json(res, 400, {});
+    }
+    if (req.method === "POST" && url === "/camera/sdk/ptz/digital_zoom") {
+      const b = await readBody(req);
+      if (typeof b.digital_enable !== "boolean") return json(res, 400, { code: 400, err_idx: 32, detail: "digital_enable" });
+      state.digitalEnable = b.digital_enable;
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "POST" && url === "/camera/sdk/ptz/ptz_sync") {
+      const b = await readBody(req);
+      if (typeof b.ptz_sync_enable !== "boolean") return json(res, 400, { code: 400, err_idx: 32, detail: "ptz_sync_enable" });
+      state.ptzSync = b.ptz_sync_enable;
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "GET" && url === "/camera/sdk/image") {
+      return json(res, 200, {
+        hdr: { fps: 30, enable: state.hdr === "on" },
+        exposure: {
+          auto: state.exposureMode === "auto",
+          mode: state.exposureAutoMode === "face" ? 1 : 0,
+          is_iso_auto: state.isoAuto,
+          is_shutter_auto: state.shutterAuto,
+          compensate: state.evbias,
+          iso_min: state.isoMin,
+          iso_max: state.isoMax,
+          shutter_max: 33,
+          shutter_value: state.shutterValue,
+          iso: state.iso,
+          aperture_min: 170,
+          aperture_max: 700,
+          aperture: state.aperture,
+        },
+        gamma_setting: state.gamma,
+      });
+    }
+    if (req.method === "POST" && url === "/camera/sdk/image_exposure") {
+      const b = await readBody(req);
+      if (typeof b.auto !== "boolean") return json(res, 400, { code: 400, err_idx: 0 });
+      state.exposureMode = b.auto ? "auto" : "manual";
+      if (typeof b.mode === "number") state.exposureAutoMode = b.mode === 1 ? "face" : "global";
+      if (typeof b.iso_auto === "boolean") state.isoAuto = b.iso_auto;
+      if (typeof b.shutter_auto === "boolean") state.shutterAuto = b.shutter_auto;
+      if (typeof b.compensate === "number") state.evbias = b.compensate;
+      if (typeof b.iso_min === "number") state.isoMin = b.iso_min;
+      if (typeof b.iso_max === "number") state.isoMax = b.iso_max;
+      if (typeof b.shutter_value === "number") state.shutterValue = b.shutter_value;
+      if (typeof b.iso === "number") state.iso = b.iso;
+      if (typeof b.aperture === "number") state.aperture = b.aperture;
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "POST" && url === "/camera/sdk/image_gamma") {
+      const b = await readBody(req);
+      state.gamma = {
+        mode: Number(b.mode ?? 0),
+        lut_node_num: Number(b.lut_node_num ?? 0),
+        lut_node: Array.isArray(b.lut_node) ? (b.lut_node as Array<{ lut_x: number; lut_y: number }>) : [],
+      };
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "GET" && url === "/camera/sdk/timecode/status") {
+      return json(res, 200, {
+        tc_mode: 0,
+        tc_df_mode: state.tcDfMode,
+        tc_display: state.tcDisplay,
+        tc_frame_cnt: 307287,
+        tc_rate_num: 30000,
+        tc_rate_den: 1000,
+        drop_flag: false,
+        support: true,
+      });
+    }
+    if (req.method === "GET" && url === "/camera/sdk/timecode/sync/status") {
+      return json(res, 200, { tc_sync_status: 4 });
+    }
+    if (req.method === "GET" && url === "/camera/sdk/device/time") {
+      return json(res, 200, { systime: "2026-12-16 19:50:47.831945 UTC" });
+    }
+    if (req.method === "POST" && url === "/camera/sdk/timecode/show") {
+      const b = await readBody(req);
+      state.tcDisplay = Boolean(b.enable);
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "POST" && url === "/camera/sdk/timecode/dfmode") {
+      const b = await readBody(req);
+      state.tcDfMode = Number(b.mode);
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "POST" && (url === "/camera/sdk/timecode/reset" || url === "/camera/sdk/timecode/sync" || url === "/camera/sdk/timecode/syncsys")) {
+      state.tcActions.push(url.split("/").pop()!);
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "GET" && url === "/camera/sdk/ptp/config") {
+      return json(res, 200, state.ptpConfig);
+    }
+    if (req.method === "GET" && url === "/camera/sdk/ptp/status") {
+      return json(res, 200, state.ptpStatus);
+    }
+    if (req.method === "POST" && url === "/camera/sdk/ptp/enable") {
+      const b = await readBody(req);
+      state.ptpConfig.enable = Boolean(b.value);
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "POST" && url === "/camera/sdk/ptp/domain") {
+      const b = await readBody(req);
+      state.ptpConfig.domain = Number(b.value);
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "POST" && url === "/camera/sdk/ptp/ms_mode") {
+      const b = await readBody(req);
+      state.ptpConfig.ms_mode = Number(b.value);
+      return json(res, 200, { code: 200, err_idx: 0 });
+    }
+    if (req.method === "POST" && url === "/camera/sdk/ptp/intf_mode") {
+      const b = await readBody(req);
+      state.ptpConfig.intf_mode = Number(b.value);
+      return json(res, 200, { code: 200, err_idx: 0 });
     }
   // ---- the 2026-09-30 vendor-doc surface ----------------------------------
   // Uniform shape: GET returns {key: value}, PUT {key: value} mutates.
@@ -529,6 +683,8 @@ function makeFakeTail2(): Promise<{ api: Tail2Api; state: FakeState; close: () =
   }
   if (await pair(`${p}/ndi-rtsp-srt/control`, "control", () => state.stream, (v) => (state.stream = v as "ndi"))) return;
   if (await pair(`${p}/ai/human/onlyme`, "enable", () => state.onlyMe, (v) => (state.onlyMe = v as boolean))) return;
+  if (await pair(`${p}/ai/composition/verticaloffsetlock`, "enable", () => state.panAxisLock, (v) => (state.panAxisLock = v as boolean))) return;
+  if (await pair(`${p}/ai/composition/horizontaloffsetlock`, "enable", () => state.tiltAxisLock, (v) => (state.tiltAxisLock = v as boolean))) return;
   if (await pair(`${p}/audio/input/volume`, "volume", () => state.volume, (v) => (state.volume = v as number))) return;
   if (await pair(`${p}/audio/input/mute`, "enable", () => state.audioMute, (v) => (state.audioMute = v as boolean))) return;
 
@@ -544,6 +700,9 @@ function makeFakeTail2(): Promise<{ api: Tail2Api; state: FakeState; close: () =
       power_on: state.powerOn,
       switch_portrait: state.portrait,
       zoom_ratio: state.zoom,
+      digital_zoom: state.digitalEnable,
+      ptz_sync: state.ptzSync,
+      only_me: state.onlyMe,
       roll_bias: state.rollBias,
       ai_mode: state.aiMode,
       ndi: { enable: true },
@@ -909,5 +1068,63 @@ describe("Tail2Api", () => {
     // hint — not as a raw SyntaxError from res.json().
     await expect(api.info()).rejects.toThrow(/another device.*obsbot_tail2_scan/s);
     await new Promise<void>((r) => srv.close(() => r()));
+  });
+
+  // ---- Tail 2 ADV endpoints & compatibility ---------------------------------
+
+  it("throws Tail2UnsupportedError when /camera/test/status returns camera_tools [USAGE] text", async () => {
+    fake.state.testStatusUsageText = true;
+    await expect(fake.api.liveStatus()).rejects.toBeInstanceOf(Tail2UnsupportedError);
+  });
+
+  it("Tail 2 ADV REST digitalZoomSet, ptzSync, presetSetInitial, and axis locks work", async () => {
+    await fake.api.digitalZoomSet(false);
+    expect(fake.state.digitalEnable).toBe(false);
+    expect((await fake.api.status()).digital_zoom).toBe(false);
+
+    const sync = await fake.api.ptzSyncSet(true, fastVerify);
+    expect(sync).toEqual({ settled: true, enable: true });
+    expect(await fake.api.ptzSyncGet()).toEqual({ enable: true });
+
+    const init = await fake.api.presetSetInitial(0);
+    expect(init).toEqual({ id: 0, name: "Default" });
+    expect(fake.state.initialPresetId).toBe(0);
+    await expect(fake.api.presetSetInitial(2)).rejects.toThrow(/empty/);
+
+    expect(await fake.api.panAxisLockSet(true, fastVerify)).toEqual({ settled: true, enable: true });
+    expect(await fake.api.panAxisLockGet()).toEqual({ enable: true });
+    expect(await fake.api.tiltAxisLockSet(true, fastVerify)).toEqual({ settled: true, enable: true });
+    expect(await fake.api.tiltAxisLockGet()).toEqual({ enable: true });
+  });
+
+  it("Tail 2 ADV imageExposureSet, gammaSet, timecode, and PTP endpoints round-trip", async () => {
+    const exp = await fake.api.imageExposureSet(
+      { auto: false, iso: 400, iso_auto: false, shutter_value: 30, shutter_auto: false, aperture: 280 },
+      fastVerify,
+    );
+    expect(exp.settled).toBe(true);
+    expect(exp.exposure).toMatchObject({ auto: false, iso: 400, shutter_value: 30, aperture: 280 });
+
+    const g = await fake.api.gammaSet([{ x: 255, y: 200 }, { x: 0, y: 10 }], fastVerify);
+    expect(g.settled).toBe(true);
+    expect(g.gamma).toEqual({
+      mode: 1,
+      lut_node_num: 2,
+      lut_node: [{ lut_x: 0, lut_y: 10 }, { lut_x: 255, lut_y: 200 }],
+    });
+
+    expect(await fake.api.timecodeShowSet(true, fastVerify)).toEqual({ settled: true, tc_display: true });
+    expect(await fake.api.timecodeDfModeSet("ndf", fastVerify)).toEqual({ settled: true, tc_df_mode: 1 });
+    await fake.api.timecodeReset();
+    await fake.api.timecodeSyncExternal();
+    await fake.api.timecodeSyncSystem();
+    expect(fake.state.tcActions).toEqual(["reset", "sync", "syncsys"]);
+    expect((await fake.api.deviceTimeGet()).systime).toContain("UTC");
+
+    expect(await fake.api.ptpDomainSet(5, fastVerify)).toEqual({ settled: true, domain: 5 });
+    expect(await fake.api.ptpMsModeSet("prefer_master", fastVerify)).toEqual({ settled: true, ms_mode: 2 });
+    expect(await fake.api.ptpInterfaceModeSet("wired", fastVerify)).toEqual({ settled: true, intf_mode: 1 });
+    expect(await fake.api.ptpEnableSet(true, fastVerify)).toEqual({ settled: true, enable: true });
+    expect(await fake.api.ptpStatusGet()).toMatchObject({ state: 0, role: 0 });
   });
 });

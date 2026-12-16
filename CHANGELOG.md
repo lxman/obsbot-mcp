@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.10.0] — 2026-12-16
+
+### Added: OBSBOT Tail 2 ADV (`cm104`, firmware `1.26.2.1`) support and 5 new MCP tools
+
+- **New Tail 2 ADV MCP tools (`src/tail2/api.ts`, `src/tail2/tools.ts`):**
+  - `obsbot_tail2_ptz_sync` — read or toggle PTZ sync (`POST /camera/sdk/ptz/ptz_sync`), verified against `ptz_sync` on the WebSocket status push.
+  - `obsbot_tail2_preset_set_initial` — set an occupied preset slot (`1–3`) as the camera's initial boot pose (`PUT /camera/sdk/ptz/preset` with `operation: "asInitialState"`).
+  - `obsbot_tail2_timecode` — read timecode status, sync status, and UTC device time, or configure OSD display, drop-frame mode (`df`/`ndf`), reset, external sync, and system sync (`/camera/sdk/timecode/*`, `/camera/sdk/device/time`).
+  - `obsbot_tail2_ptp` — read or configure PTP multi-camera time sync (`enabled`, `domain` `0–127`, `msMode`, `interfaceMode`; `/camera/sdk/ptp/*`).
+  - `obsbot_tail2_gamma` — read, set (up to 20 points `0..255`), or reset the exposure gamma LUT curve (`POST /camera/sdk/image_gamma`).
+- **Expanded exposure & axis-lock controls:**
+  - `obsbot_tail2_exposure`: added `aperture` (`f/1.7`–`f/7.0`), `isoAuto`, `shutterAuto`, decimal shutter speeds (`1/12.5`, `1/6.25`, `1/2.5`), and `GET /camera/sdk/image` + `POST /camera/sdk/image_exposure` fallback when `/image/exposure/manual/*` returns HTTP `404`.
+  - `obsbot_tail2_track_custom`: added REST `panLock` (`verticaloffsetlock`) and `tiltLock` (`horizontaloffsetlock`) controls.
+
+### Fixed: Tail 2 ADV compatibility across discovery, zoom, live status, OnlyMe, stream config, and AF track
+
+- **mDNS MAC identity & registry aliases (`src/tail2/mdns.ts`, `src/tail2/registry.ts`):** `parseTail2Announcement()` matches the primary MAC (`wifi_mac` vs `ble_mac`) against the `device_name` suffix and `product_type: 8`, and `Tail2Registry` retains alternate MACs in `altMacs` across `refresh()` so both addresses resolve to the same entry.
+- **Zoom ceiling (`obsbot_tail2_zoom`):** raised schema upper bound from `12.0` to `40.0` (Tail 2 ADV `21x` optical / `40x` hybrid).
+- **Hybrid zoom (`obsbot_tail2_hybrid_zoom`):** prefers native REST `POST /camera/sdk/ptz/digital_zoom` + WebSocket `digital_zoom` readback on Tail 2 ADV and falls back to UDP `9999` + `/camera/test/status` on Tail 2.
+- **Live status fallback (`obsbot_tail2_live_status`):** detects `camera_tools` `[USAGE]` text from `/camera/test/status` (`Tail2UnsupportedError`) and falls back to WebSocket status + `/camera/sdk/image`.
+- **OnlyMe (`obsbot_tail2_only_me`):** falls back to WebSocket `only_me` on GET `404` and returns a clear error on PUT `404`.
+- **Stream config & AF track (`obsbot_tail2_stream_config`, `obsbot_tail2_af_track`):** resolution regex accepts `100`/`120` fps and drop-frame rates (`P23D98`, `P29D97`, `P59D94`); `af_track` accepts `foreground` (with `front` normalized as alias).
+
+### Security & Dependencies
+
+- Upgraded `ws` to `^8.23.3`, `@types/ws` to `^8.18.2`, and resolved transitive `vite` and `cross-spawn` advisories (`0 vulnerabilities` in `npm audit`).
+
 ## [0.9.6] — 2026-11-05
 
 ### Fixed: recognize sleeping Tail 2 cameras in `addHost()` and parse plain-text `code:200` wake ACKs

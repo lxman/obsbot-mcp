@@ -2,6 +2,23 @@ import { z } from "zod";
 import { writeFile } from "node:fs/promises";
 import type { ToolDef } from "../mcp/tools.js";
 import type { Tail2Registry } from "./registry.js";
+import {
+  Tail2HttpError,
+  Tail2UnsupportedError,
+  shutterIndexToLabel,
+  shutterLabelToIndex,
+  apertureFToCode,
+  TAIL2_SHUTTER_TABLE,
+  TAIL2_APERTURE_CODES,
+  TIMECODE_SYNC_STATUS_NAMES,
+  PTP_STATE_NAMES,
+  PTP_ROLE_NAMES,
+  PTP_INTF_TYPE_NAMES,
+  PTP_MS_MODES,
+  PTP_INTF_MODES,
+  type PtpConfig,
+  type PtpStatus,
+} from "./api.js";
 import { srtSnapshot, ndiToolsInstalled, type SrtSnapshot } from "./snapshot.js";
 import { moveAbsolute } from "./move.js";
 import { hybridZoomSet, sendUdpFrame, kvSet, f32Bits, KV_KEYS, type UdpFrameSender } from "./udp.js";
@@ -59,7 +76,7 @@ const sleepSchema = withCamera({});
 const statusSchema = withCamera({});
 const infoSchema = withCamera({});
 const zoomSchema = withCamera({
-  ratio: num().pipe(z.number().min(1.0).max(12.0)),
+  ratio: num().pipe(z.number().min(1.0).max(40.0)),
   speed: num().pipe(z.number().int().min(1).max(10)).default(5),
 });
 const recenterSchema = withCamera({});
@@ -109,7 +126,7 @@ const usbModeSchema = withCamera({ mode: z.enum(["mtp", "uvc"]).optional() });
 const antiFlickerSchema = withCamera({
   mode: z.enum(["off", "50hz", "60hz"]).optional(),
 });
-const afTrackSchema = withCamera({ mode: z.enum(["global", "face", "front"]).optional() });
+const afTrackSchema = withCamera({ mode: z.enum(["global", "face", "foreground", "front"]).optional() });
 const isoRangeSchema = withCamera({
   min: num().pipe(z.number().int().min(100).max(6400)).optional(),
   max: num().pipe(z.number().int().min(100).max(6400)).optional(),
@@ -122,7 +139,7 @@ const gestureSchema = withCamera({
 });
 const streamConfigSchema = withCamera({
   encoder: z.enum(["h264", "h265"]).optional(),
-  resolution: z.string().regex(/^\d{3,4}X\d{3,4}P\d{2}$/).optional(),
+  resolution: z.string().regex(/^\d{3,4}X\d{3,4}P\d{2,3}(?:D\d{2})?$/).optional(),
   bitrate: num().pipe(z.number().min(0.7).max(160)).optional(),
 });
 const exportLogSchema = withCamera({ path: z.string().min(1) });
@@ -137,6 +154,56 @@ const trackCustomSchema = withCamera({
   tilt: num().pipe(z.number().int().min(1).max(10)).optional(),
   panAuto: bool().optional(),
   tiltAuto: bool().optional(),
+  panLock: bool().optional(),
+  tiltLock: bool().optional(),
+});
+const ptzSyncSchema = withCamera({ enable: bool().optional() });
+const timecodeSchema = withCamera({
+  action: z.enum(["reset", "sync_external", "sync_system"]).optional(),
+  display: bool().optional(),
+  dropFrame: z.enum(["df", "ndf"]).optional(),
+});
+const ptpSchema = withCamera({
+  enabled: bool().optional(),
+  domain: num().pipe(z.number().int().min(0).max(127)).optional(),
+  msMode: z.enum(["auto", "prefer_slave", "prefer_master"]).optional(),
+  interfaceMode: z.enum(["auto", "wired", "wireless"]).optional(),
+});
+const gammaSchema = withCamera({
+  reset: bool().optional(),
+  points: z
+    .array(
+      z.object({
+        x: num().pipe(z.number().int().min(0).max(255)),
+        y: num().pipe(z.number().int().min(0).max(255)),
+      }),
+    )
+    .max(20)
+    .optional(),
+});
+
+const reverseEnum = (map: Record<string, number>, val: number): string | undefined =>
+  Object.entries(map).find(([, n]) => n === val)?.[0];
+
+const formatPtp = (cfg: PtpConfig, st: PtpStatus) => ({
+  config: {
+    enabled: cfg.enable,
+    domain: cfg.domain,
+    msMode: reverseEnum(PTP_MS_MODES, cfg.ms_mode) ?? String(cfg.ms_mode),
+    interfaceMode: reverseEnum(PTP_INTF_MODES, cfg.intf_mode) ?? String(cfg.intf_mode),
+  },
+  status: {
+    state: st.state,
+    stateName: PTP_STATE_NAMES[st.state] ?? "unknown",
+    role: st.role,
+    roleName: PTP_ROLE_NAMES[st.role] ?? "unknown",
+    progress: st.progress,
+    interfaceIp: st.intf_ip,
+    interfaceType: PTP_INTF_TYPE_NAMES[st.intf_type] ?? String(st.intf_type),
+    errCode: st.err_code,
+    ...(st.offset !== undefined ? { offsetUs: st.offset } : {}),
+    ...(st.long_network_quality !== undefined ? { networkQuality: st.long_network_quality } : {}),
+  },
 });
 
 const PRESET_SHAPE_NOTE =
@@ -253,9 +320,9 @@ export function createTail2Tools(
       name: "obsbot_tail2_info",
       description:
         "Read a Tail 2's identity and static configuration in one call: device_info (name, " +
-        "MAC, wired/wireless IPs), range (zoom 1.0–12.0, focus 1–100, exposure, white " +
-        "balance 2000–10000K, image adjust ranges), and networkconfig (NDI/stream encoder " +
-        "settings). Read-only.",
+        "MAC, wired/wireless IPs), range (zoom 1.0–12.0 on Tail 2 or 1.0–40.0 on Tail 2 ADV, " +
+        "focus 1–100, exposure, white balance 2000–10000K, image adjust ranges), and " +
+        "networkconfig (NDI/stream encoder settings). Read-only.",
       schema: infoSchema,
       handler: async (args: unknown) => {
         const { camera } = infoSchema.parse(args);
@@ -270,8 +337,8 @@ export function createTail2Tools(
     {
       name: "obsbot_tail2_zoom",
       description:
-        "Set absolute zoom ratio on a Tail 2 (1.0–12.0 — twelve x, six times the Tiny 2's " +
-        "range; scale is the camera's own ratio, not a magnification multiple). speed 1–10 " +
+        "Set absolute zoom ratio on a Tail 2 (1.0–12.0 on Tail 2, 1.0–40.0 on Tail 2 ADV — " +
+        "check obsbot_tail2_info ranges.zoom; scale is the camera's own ratio). speed 1–10 " +
         "is REQUIRED by the firmware and defaults to 5. Zoom ramps mechanically; the tool " +
         "polls the readback and returns settled:false if it hadn't arrived within ~5s — the " +
         "command was still sent. Hardware-verified 2026-09-26.",
@@ -286,29 +353,50 @@ export function createTail2Tools(
     {
       name: "obsbot_tail2_hybrid_zoom",
       description:
-        "Unlock (or re-lock) the Tail 2's hybrid digital zoom — the control OBSBOT Center owns. " +
-        "Out of the box the camera's advertised 12x range is walled at its 5x OPTICAL ceiling " +
-        "across the entire REST API: PUT ptz/zoom above 5.0 is acknowledged but silently pins at " +
-        "5.0. Center unlocks the 5-12x digital region through its private UDP 9999 protocol; this " +
-        "tool speaks that protocol directly (both checksums decoded — the synthesizer reproduces " +
-        "Center's captured frames byte-for-byte; TAIL2-PROTOCOL.md §10). Verified by readback " +
-        "from the live status snapshot (zoom_infos.digital_enable); returns settled:false if the " +
-        "readback hadn't caught up — behavioral double-check: obsbot_tail2_zoom ratio 6.0 settles " +
-        "above 5.0 only when enabled. Works with OBSBOT Center closed. Hardware-verified both " +
-        "directions 2026-09-30, including full synthesis with a fresh sequence number.",
+        "Unlock (or re-lock) hybrid digital zoom beyond the optical ceiling (5–12x on Tail 2; " +
+        "21–40x on Tail 2 ADV). Uses POST /camera/sdk/ptz/digital_zoom on Tail 2 ADV (verified " +
+        "via WebSocket digital_zoom) and falls back to the private UDP 9999 protocol on Tail 2 " +
+        "(verified via /camera/test/status zoom_infos.digital_enable). Works with OBSBOT Center " +
+        "closed.",
       schema: withCamera({ enabled: bool() }),
       handler: async (args: unknown) => {
         const { camera, enabled } = withCamera({ enabled: bool() }).parse(args);
         const entry = await registry.resolve(camera);
         const host = entry.hosts[0]!;
-        await hybridZoomSet(host, enabled, udpSend);
-        // The write has no ack frame; the live snapshot regenerates per
-        // request, so poll digital_enable until it matches (bounded).
+        let transport: "rest" | "udp" = "rest";
+        if (typeof entry.api.digitalZoomSet === "function") {
+          try {
+            await entry.api.digitalZoomSet(enabled);
+          } catch (e) {
+            if (e instanceof Tail2HttpError && e.status === 404) {
+              transport = "udp";
+              await hybridZoomSet(host, enabled, udpSend);
+            } else {
+              throw e;
+            }
+          }
+        } else {
+          transport = "udp";
+          await hybridZoomSet(host, enabled, udpSend);
+        }
+
         let settled = false;
         for (let i = 0; i < 4 && !settled; i++) {
           if (i > 0) await new Promise((r) => setTimeout(r, 400));
           try {
-            if ((await entry.api.hybridZoomEnabled()) === enabled) settled = true;
+            if (transport === "rest") {
+              if ((await entry.api.status()).digital_zoom === enabled) settled = true;
+            } else {
+              try {
+                if ((await entry.api.hybridZoomEnabled()) === enabled) settled = true;
+              } catch (e) {
+                if (e instanceof Tail2UnsupportedError) {
+                  if ((await entry.api.status()).digital_zoom === enabled) settled = true;
+                } else {
+                  throw e;
+                }
+              }
+            }
           } catch {
             // Readback is best-effort: the write itself is fire-and-forget.
           }
@@ -317,10 +405,13 @@ export function createTail2Tools(
           ok: true,
           enabled,
           settled,
+          transport,
           note: settled
-            ? "readback-verified via /camera/test/status (zoom_infos.digital_enable)"
+            ? transport === "rest"
+              ? "readback-verified via WS status (digital_zoom)"
+              : "readback-verified via /camera/test/status (zoom_infos.digital_enable)"
             : "sent, but the readback had not caught up — retry this call or verify " +
-              "behaviorally with obsbot_tail2_zoom (ratio >5.0 settles only when enabled)",
+              "behaviorally with obsbot_tail2_zoom above the optical ceiling",
         };
       },
     },
@@ -388,14 +479,15 @@ export function createTail2Tools(
     {
       name: "obsbot_tail2_af_track",
       description:
-        "Read or set the autofocus track mode: global, face or front (Center's radios; `face` " +
-        "measured on the wire, the other two are the presumed strings). Readback-verified write.",
+        "Read or set the autofocus track mode: global, face or foreground (\"front\" accepted " +
+        "as an alias for \"foreground\"). Readback-verified write.",
       schema: afTrackSchema,
       handler: async (args: unknown) => {
         const { camera, mode } = afTrackSchema.parse(args);
         const { api } = await registry.resolve(camera);
         if (mode === undefined) return await api.afTrackGet();
-        const r = await api.afTrackSet(mode);
+        const normalized = mode === "front" ? "foreground" : mode;
+        const r = await api.afTrackSet(normalized);
         return { ok: true, ...r };
       },
     },
@@ -450,10 +542,11 @@ export function createTail2Tools(
       name: "obsbot_tail2_stream_config",
       description:
         "Read (bare) or set the stream encoder configuration shared by the network outputs: " +
-        "encoder (h264/h265), resolution (camera format like 1920X1080P30), bitrate (Mbps). " +
-        "The bare read also includes the RTSP URLs for both network interfaces. GATED (MEASURED " +
-        "2026-10-01): resolution writes 500 while an output is live — set obsbot_tail2_stream " +
-        "output:\"off\" first (encoder and bitrate writes are ungated). Readback-verified writes.",
+        "encoder (h264/h265), resolution (camera format like 1920X1080P30, 1920X1080P120, or " +
+        "3840X2160P59D94), bitrate (Mbps). The bare read also includes the RTSP URLs for both " +
+        "network interfaces. GATED (MEASURED 2026-10-01): resolution writes 500 while an output " +
+        "is live — set obsbot_tail2_stream output:\"off\" first (encoder and bitrate writes are " +
+        "ungated). Readback-verified writes.",
       schema: streamConfigSchema,
       handler: async (args: unknown) => {
         const { camera, encoder, resolution, bitrate } = streamConfigSchema.parse(args);
@@ -498,12 +591,15 @@ export function createTail2Tools(
         "internals including digital_enable (the hybrid-zoom state, the readback " +
         "obsbot_tail2_hybrid_zoom verifies against), runtime exposure truth (shutter/ISO/aperture " +
         "as actually running), battery/lens temperatures, boot stage and uptime, and accessory " +
-        "state (360° base, BT remote, tally). Regenerated server-side per request.",
+        "state (360° base, BT remote, tally). On Tail 2 ADV firmware where /camera/test/status " +
+        "returns CLI help instead of JSON, falls back to WS status + /camera/sdk/image.",
       schema: liveStatusSchema,
       handler: async (args: unknown) => {
         const { camera } = liveStatusSchema.parse(args);
         const { api } = await registry.resolve(camera);
-        const s = (await api.liveStatus()) as {
+        const n = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined);
+        const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+        let s: {
           status?: {
             init?: { stage?: string; poweron_pts?: number };
             system?: unknown;
@@ -525,13 +621,52 @@ export function createTail2Tools(
             };
           };
         };
+        try {
+          s = (await api.liveStatus()) as typeof s;
+        } catch (e) {
+          if (!(e instanceof Tail2UnsupportedError)) throw e;
+          const st = await api.status();
+          const img = (await api.imageState().catch(() => ({}))) as {
+            exposure?: Record<string, unknown>;
+          };
+          const exp = img.exposure ?? {};
+          const ds = (st.device_status ?? {}) as Record<string, unknown>;
+          const shutterIdx = n(exp.shutter_value);
+          const apCode = n(exp.aperture);
+          return {
+            supported: false,
+            source: "fallback",
+            note: "/camera/test/status returned CLI usage text on this firmware; distilled from WS status + /camera/sdk/image (live gimbal pose is unavailable).",
+            gimbal: {
+              euler: { x: undefined, y: undefined, z: undefined },
+              joint: { x: undefined, y: undefined, z: undefined },
+              attitude: st.switch_portrait ? "PORTRAIT" : "LANDSCAPE",
+            },
+            zoom: {
+              hybridDigitalEnable: st.digital_zoom,
+              settingCurrent: n(st.zoom_ratio),
+            },
+            exposureRuntime: {
+              shutter: shutterIdx !== undefined ? shutterIndexToLabel(shutterIdx) : undefined,
+              iso: n(exp.iso),
+              aperture: apCode !== undefined ? `F${(apCode / 100).toFixed(1)}` : undefined,
+            },
+            power: {
+              batteryCapacity: n(ds.battery_cap),
+              batteryTempC: n(ds.battery_temperature),
+              charging: ds.is_charge === true,
+              lensTempC: n(ds.lens_temperature),
+            },
+            accessories: {
+              remoteAttached: ds.is_remote_attached === true,
+            },
+          };
+        }
         const gimbal = s.status?.device?.gimbal_status;
         const zi = s.status?.sync_push?.media_status?.zoom_infos ?? {};
         const iq = s.status?.sync_push?.iq_status ?? {};
         // The runtime exposure fields live under `exposure_params`.
         const ae = ((iq.exposure_params instanceof Object ? iq.exposure_params : {}) as Record<string, unknown>);
-        const n = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined);
-        const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
         return {
           gimbal: {
             euler: {
@@ -610,19 +745,24 @@ export function createTail2Tools(
       name: "obsbot_tail2_track_custom",
       description:
         "Configure CUSTOM tracking speed (Center's `customized` track speed): enable it, set the " +
-        "per-axis Pan/Tilt speeds 1-10, and toggle the per-axis Auto buttons. Bare call reads " +
-        "current state from the status push (tracking_settings, locks included read-only). " +
-        "Writes ride UDP 9999 keys 04/07/0a/06/09 (pan/tilt travel as float32 slider/10 on the " +
-        "wire; keys 06/09 are the Auto buttons — hardware-verified against horizontal_auto/" +
-        "vertical_auto). The AXIS LOCKS have no known write path (not UDP, REST guesses 404) — " +
-        "shown read-only. Verified by tracking_settings readback.",
+        "per-axis Pan/Tilt speeds 1-10, toggle the per-axis Auto buttons, and toggle Pan/Tilt " +
+        "axis locks (panLock/tiltLock). Bare call reads current state from the status push " +
+        "(tracking_settings). Speed/Auto writes ride UDP 9999 keys 04/07/0a/06/09. Axis locks " +
+        "use REST endpoints on Tail 2 ADV (verticaloffsetlock / horizontaloffsetlock) and are " +
+        "read-only on older Tail 2 firmware. Verified by tracking_settings readback.",
       schema: trackCustomSchema,
       handler: async (args: unknown) => {
-        const { camera, enabled, pan, tilt, panAuto, tiltAuto } = trackCustomSchema.parse(args);
+        const { camera, enabled, pan, tilt, panAuto, tiltAuto, panLock, tiltLock } =
+          trackCustomSchema.parse(args);
         const entry = await registry.resolve(camera);
         const readBare =
-          enabled === undefined && pan === undefined && tilt === undefined &&
-          panAuto === undefined && tiltAuto === undefined;
+          enabled === undefined &&
+          pan === undefined &&
+          tilt === undefined &&
+          panAuto === undefined &&
+          tiltAuto === undefined &&
+          panLock === undefined &&
+          tiltLock === undefined;
         if (readBare) {
           const st = (await entry.api.status()) as {
             tracking_settings?: Record<string, unknown>;
@@ -649,7 +789,31 @@ export function createTail2Tools(
         // only keys that do; everything else is 4-byte.
         if (panAuto !== undefined) await kvSet(host, KV_KEYS.panAuto, panAuto, udpSend, undefined, { bool8: true });
         if (tiltAuto !== undefined) await kvSet(host, KV_KEYS.tiltAuto, tiltAuto, udpSend, undefined, { bool8: true });
-        // Readback: tracking_settings reflects pan/tilt/autos; the mode shows
+        if (panLock !== undefined) {
+          try {
+            out.panLock = await entry.api.panAxisLockSet(panLock);
+          } catch (e) {
+            if (e instanceof Tail2HttpError && e.status === 404) {
+              throw new Error(
+                "panLock is not supported over REST on this firmware (PUT /camera/sdk/ai/composition/verticaloffsetlock returned 404).",
+              );
+            }
+            throw e;
+          }
+        }
+        if (tiltLock !== undefined) {
+          try {
+            out.tiltLock = await entry.api.tiltAxisLockSet(tiltLock);
+          } catch (e) {
+            if (e instanceof Tail2HttpError && e.status === 404) {
+              throw new Error(
+                "tiltLock is not supported over REST on this firmware (PUT /camera/sdk/ai/composition/horizontaloffsetlock returned 404).",
+              );
+            }
+            throw e;
+          }
+        }
+        // Readback: tracking_settings reflects pan/tilt/autos/locks; the mode shows
         // `customized` once enabled.
         const st = (await entry.api.status()) as { tracking_settings?: Record<string, unknown> };
         const t = st.tracking_settings ?? {};
@@ -657,6 +821,8 @@ export function createTail2Tools(
           mode: (await entry.api.trackSpeedGet()).speed,
           pan: t.horizontalSpeed,
           tilt: t.verticalSpeed,
+          panLock: t.PanAxisLock,
+          tiltLock: t.TiltAxisLock,
           panAuto: t.horizontal_auto,
           tiltAuto: t.vertical_auto,
         };
@@ -900,18 +1066,20 @@ export function createTail2Tools(
     {
       name: "obsbot_tail2_exposure",
       description:
-        "Read (bare call) or set the Tail 2's exposure. mode manual|auto; in AUTO: face " +
-        "(face-priority AE, global|face) and evbias (-3.0..3.0, ~0.3 steps); in MANUAL: iso " +
-        "(100-6400) and shutter (\"1/N\", 1/6400..1/30). Manual values only exist in manual mode " +
-        "and face/evbias only in auto — a bare call reports whichever set the current mode " +
-        "exposes. Note: the camera's manual ISO granularity is finer than the doc claims " +
-        "(a live-AE value like 894 reads back).",
+        "Read (bare call) or set exposure. mode manual|auto; in AUTO: face (global|face) and " +
+        "evbias (-3.0..3.0); in MANUAL: iso (100-6400), shutter (\"1/N\" such as 1/60 or 1/12.5), " +
+        "and on Tail 2 ADV aperture (1.7, 1.8, 2.0, 2.4, 2.8, 4.0, 5.6, 7.0), isoAuto, and " +
+        "shutterAuto. Falls back to GET /camera/sdk/image + POST /camera/sdk/image_exposure " +
+        "when /exposure/manual/* returns 404 (Tail 2 ADV).",
       schema: withCamera({
         mode: z.enum(["manual", "auto"]).optional(),
         face: bool().optional(),
         evbias: num().pipe(z.number().min(-3).max(3)).optional(),
         iso: num().pipe(z.number().min(100).max(6400)).optional(),
-        shutter: z.string().regex(/^1\/\d+$/).optional(),
+        shutter: z.string().regex(/^1\/\d+(?:\.\d+)?$/).optional(),
+        aperture: num().pipe(z.number().min(1.7).max(7.0)).optional(),
+        isoAuto: bool().optional(),
+        shutterAuto: bool().optional(),
       }),
       handler: async (args: unknown) => {
         const schema = withCamera({
@@ -919,27 +1087,117 @@ export function createTail2Tools(
           face: bool().optional(),
           evbias: num().pipe(z.number().min(-3).max(3)).optional(),
           iso: num().pipe(z.number().min(100).max(6400)).optional(),
-          shutter: z.string().regex(/^1\/\d+$/).optional(),
+          shutter: z.string().regex(/^1\/\d+(?:\.\d+)?$/).optional(),
+          aperture: num().pipe(z.number().min(1.7).max(7.0)).optional(),
+          isoAuto: bool().optional(),
+          shutterAuto: bool().optional(),
         });
-        const { camera, mode, face, evbias, iso, shutter } = schema.parse(args);
+        const { camera, mode, face, evbias, iso, shutter, aperture, isoAuto, shutterAuto } =
+          schema.parse(args);
+
+        let apertureCode: number | undefined;
+        if (aperture !== undefined) {
+          apertureCode = apertureFToCode(aperture);
+          if (apertureCode === undefined) {
+            throw new Error(
+              `unsupported aperture f/${aperture}; valid stops: ${TAIL2_APERTURE_CODES.map((c) => (c / 100).toFixed(1)).join(", ")}`,
+            );
+          }
+        }
+        let shutterIdx: number | undefined;
+        if (shutter !== undefined) {
+          shutterIdx = shutterLabelToIndex(shutter);
+        }
+
         const { api } = await registry.resolve(camera);
         const out: Record<string, unknown> = {};
-        if (mode !== undefined) Object.assign(out, await api.exposureModeSet(mode));
-        if (face !== undefined) Object.assign(out, await api.exposureAutoModeSet(face ? "face" : "global"));
-        if (evbias !== undefined) Object.assign(out, await api.exposureEvbiasSet(evbias));
-        if (iso !== undefined) Object.assign(out, await api.exposureIsoSet(iso));
-        if (shutter !== undefined) Object.assign(out, await api.exposureShutterSet(shutter));
-        // Mode-appropriate reads (the other mode's values are gated off —
-        // HTTP 500 — so only what exists now is reported). The AE sub-mode's
-        // key is also "mode" — renamed so it cannot clobber the exposure mode.
+        let usedImageExposure = false;
+
+        if (apertureCode !== undefined || isoAuto !== undefined || shutterAuto !== undefined) {
+          if (shutter !== undefined && shutterIdx === undefined) {
+            throw new Error(
+              `unsupported shutter "${shutter}" for image_exposure; valid: ${TAIL2_SHUTTER_TABLE.map((s) => s.label).join(", ")}`,
+            );
+          }
+          const res = await api.imageExposureSet({
+            ...(mode !== undefined ? { auto: mode === "auto" } : {}),
+            ...(face !== undefined ? { mode: face ? 1 : 0 } : {}),
+            ...(evbias !== undefined ? { compensate: evbias } : {}),
+            ...(iso !== undefined ? { iso, iso_auto: isoAuto ?? false } : isoAuto !== undefined ? { iso_auto: isoAuto } : {}),
+            ...(shutterIdx !== undefined
+              ? { shutter_value: shutterIdx, shutter_auto: shutterAuto ?? false }
+              : shutterAuto !== undefined
+                ? { shutter_auto: shutterAuto }
+                : {}),
+            ...(apertureCode !== undefined ? { aperture: apertureCode } : {}),
+          });
+          Object.assign(out, { settled: res.settled });
+          usedImageExposure = true;
+        } else {
+          if (mode !== undefined) Object.assign(out, await api.exposureModeSet(mode));
+          if (face !== undefined) Object.assign(out, await api.exposureAutoModeSet(face ? "face" : "global"));
+          if (evbias !== undefined) Object.assign(out, await api.exposureEvbiasSet(evbias));
+          if (iso !== undefined) {
+            try {
+              Object.assign(out, await api.exposureIsoSet(iso));
+            } catch (e) {
+              if (e instanceof Tail2HttpError && e.status === 404) {
+                const res = await api.imageExposureSet({ iso, iso_auto: false });
+                Object.assign(out, { settled: res.settled, iso: res.exposure.iso });
+                usedImageExposure = true;
+              } else {
+                throw e;
+              }
+            }
+          }
+          if (shutter !== undefined) {
+            try {
+              Object.assign(out, await api.exposureShutterSet(shutter));
+            } catch (e) {
+              if (e instanceof Tail2HttpError && e.status === 404) {
+                if (shutterIdx === undefined) {
+                  throw new Error(
+                    `unsupported shutter "${shutter}" for image_exposure; valid: ${TAIL2_SHUTTER_TABLE.map((s) => s.label).join(", ")}`,
+                  );
+                }
+                const res = await api.imageExposureSet({ shutter_value: shutterIdx, shutter_auto: false });
+                Object.assign(out, {
+                  settled: res.settled,
+                  shutter: shutterIndexToLabel(res.exposure.shutter_value) ?? shutter,
+                });
+                usedImageExposure = true;
+              } else {
+                throw e;
+              }
+            }
+          }
+        }
+
         const { mode: current } = await api.exposureModeGet();
         const read: Record<string, unknown> = { mode: current };
         if (current === "auto") {
           read.autoMode = (await api.exposureAutoModeGet()).mode;
           Object.assign(read, await api.exposureEvbiasGet());
         } else {
-          Object.assign(read, await api.exposureIsoGet());
-          Object.assign(read, await api.exposureShutterGet());
+          if (!usedImageExposure) {
+            try {
+              Object.assign(read, await api.exposureIsoGet());
+              Object.assign(read, await api.exposureShutterGet());
+              return { ...read, ...(Object.keys(out).length ? { applied: out } : {}) };
+            } catch (e) {
+              if (!(e instanceof Tail2HttpError && e.status === 404)) throw e;
+            }
+          }
+          const exp = await api.imageExposureGet();
+          read.iso = exp.iso;
+          read.shutter = shutterIndexToLabel(exp.shutter_value) ?? String(exp.shutter_value);
+          if (exp.is_iso_auto !== undefined) read.isoAuto = exp.is_iso_auto;
+          if (exp.is_shutter_auto !== undefined) read.shutterAuto = exp.is_shutter_auto;
+          if (typeof exp.aperture === "number") {
+            read.aperture = exp.aperture / 100;
+            if (typeof exp.aperture_min === "number") read.apertureMin = exp.aperture_min / 100;
+            if (typeof exp.aperture_max === "number") read.apertureMax = exp.aperture_max / 100;
+          }
         }
         return { ...read, ...(Object.keys(out).length ? { applied: out } : {}) };
       },
@@ -1040,14 +1298,38 @@ export function createTail2Tools(
       name: "obsbot_tail2_only_me",
       description:
         "Read (bare call) or set (enabled) the Tail 2's OnlyMe human-tracking switch — track " +
-        "only the nearest/locked person rather than reframing for everyone.",
+        "only the nearest/locked person rather than reframing for everyone. On Tail 2 ADV " +
+        "where /ai/human/onlyme returns 404, bare reads fall back to the WS status push.",
       schema: withCamera({ enabled: bool().optional() }),
       handler: async (args: unknown) => {
         const { camera, enabled } = withCamera({ enabled: bool().optional() }).parse(args);
         const { api } = await registry.resolve(camera);
-        if (enabled === undefined) return await api.onlyMeGet();
-        const r = await api.onlyMeSet(enabled);
-        return { ok: true, ...r };
+        if (enabled === undefined) {
+          try {
+            return await api.onlyMeGet();
+          } catch (e) {
+            if (e instanceof Tail2HttpError && e.status === 404) {
+              const st = await api.status();
+              return {
+                enable: st.only_me === true,
+                readOnly: true,
+                note: "GET /camera/sdk/ai/human/onlyme returned 404 on this firmware; read from WebSocket status push.",
+              };
+            }
+            throw e;
+          }
+        }
+        try {
+          const r = await api.onlyMeSet(enabled);
+          return { ok: true, ...r };
+        } catch (e) {
+          if (e instanceof Tail2HttpError && e.status === 404) {
+            throw new Error(
+              "OnlyMe write is not supported on this camera/firmware (PUT /camera/sdk/ai/human/onlyme returned 404).",
+            );
+          }
+          throw e;
+        }
       },
     },
     {
@@ -1287,6 +1569,121 @@ export function createTail2Tools(
             },
           ],
         };
+      },
+    },
+    {
+      name: "obsbot_tail2_ptz_sync",
+      description:
+        "Read (bare call) or set (enable) PTZ sync (POST /camera/sdk/ptz/ptz_sync, Tail 2 ADV). " +
+        "Reads and verifies against ptz_sync in the WebSocket status push.",
+      schema: ptzSyncSchema,
+      handler: async (args: unknown) => {
+        const { camera, enable } = ptzSyncSchema.parse(args);
+        const { api } = await registry.resolve(camera);
+        if (enable === undefined) return await api.ptzSyncGet();
+        const r = await api.ptzSyncSet(enable);
+        return { ok: true, ...r };
+      },
+    },
+    {
+      name: "obsbot_tail2_preset_set_initial",
+      description:
+        "Set an occupied Tail 2 preset slot (1–3) as the camera's initial boot pose " +
+        "(PUT /camera/sdk/ptz/preset operation:\"asInitialState\", Tail 2 ADV). Refuses an " +
+        "empty slot.",
+      schema: presetSlotSchema,
+      handler: async (args: unknown) => {
+        const { slot, camera } = presetSlotSchema.parse(args);
+        const { api } = await registry.resolve(camera);
+        const r = await api.presetSetInitial(slot - 1);
+        return { ok: true, slot, name: r.name };
+      },
+    },
+    {
+      name: "obsbot_tail2_timecode",
+      description:
+        "Read (bare call) or configure Tail 2 ADV timecode: display OSD (display), drop-frame " +
+        "mode (df|ndf), and actions (reset, sync_external, sync_system).",
+      schema: timecodeSchema,
+      handler: async (args: unknown) => {
+        const { camera, action, display, dropFrame } = timecodeSchema.parse(args);
+        const { api } = await registry.resolve(camera);
+        const applied: Record<string, unknown> = {};
+        if (display !== undefined) applied.display = await api.timecodeShowSet(display);
+        if (dropFrame !== undefined) applied.dropFrame = await api.timecodeDfModeSet(dropFrame);
+        if (action === "reset") {
+          await api.timecodeReset();
+          applied.action = "reset";
+        } else if (action === "sync_external") {
+          await api.timecodeSyncExternal();
+          applied.action = "sync_external";
+        } else if (action === "sync_system") {
+          await api.timecodeSyncSystem();
+          applied.action = "sync_system";
+        }
+        const [status, sync, dt] = await Promise.all([
+          api.timecodeStatusGet(),
+          api.timecodeSyncStatusGet(),
+          api.deviceTimeGet(),
+        ]);
+        return {
+          ...(Object.keys(applied).length ? { ok: true, applied } : {}),
+          status,
+          dfMode: status.tc_df_mode === 0 ? "df" : "ndf",
+          syncStatus: sync.tc_sync_status,
+          syncStatusName: TIMECODE_SYNC_STATUS_NAMES[sync.tc_sync_status] ?? "unknown",
+          deviceTime: dt.systime,
+        };
+      },
+    },
+    {
+      name: "obsbot_tail2_ptp",
+      description:
+        "Read (bare call) or configure Tail 2 ADV PTP multi-camera time sync: enabled, domain " +
+        "(0–127), msMode (auto|prefer_slave|prefer_master), and interfaceMode " +
+        "(auto|wired|wireless).",
+      schema: ptpSchema,
+      handler: async (args: unknown) => {
+        const { camera, enabled, domain, msMode, interfaceMode } = ptpSchema.parse(args);
+        const { api } = await registry.resolve(camera);
+        const isWrite =
+          enabled !== undefined ||
+          domain !== undefined ||
+          msMode !== undefined ||
+          interfaceMode !== undefined;
+        if (!isWrite) {
+          const [cfg, st] = await Promise.all([api.ptpConfigGet(), api.ptpStatusGet()]);
+          return formatPtp(cfg, st);
+        }
+        const applied: Record<string, unknown> = {};
+        if (enabled === false) applied.enabled = await api.ptpEnableSet(false);
+        if (domain !== undefined) applied.domain = await api.ptpDomainSet(domain);
+        if (msMode !== undefined) applied.msMode = await api.ptpMsModeSet(msMode);
+        if (interfaceMode !== undefined) {
+          applied.interfaceMode = await api.ptpInterfaceModeSet(interfaceMode);
+        }
+        if (enabled === true) applied.enabled = await api.ptpEnableSet(true);
+        const [cfg, st] = await Promise.all([api.ptpConfigGet(), api.ptpStatusGet()]);
+        return { ok: true, applied, ...formatPtp(cfg, st) };
+      },
+    },
+    {
+      name: "obsbot_tail2_gamma",
+      description:
+        "Read (bare call), set, or reset the Tail 2 ADV exposure gamma LUT curve (up to 20 " +
+        "points with integer x/y in 0..255; POST /camera/sdk/image_gamma).",
+      schema: gammaSchema,
+      handler: async (args: unknown) => {
+        const { camera, reset, points } = gammaSchema.parse(args);
+        if (reset && points && points.length > 0) {
+          throw new Error("pass either reset:true or points, not both");
+        }
+        const { api } = await registry.resolve(camera);
+        if (reset === undefined && points === undefined) {
+          return await api.gammaGet();
+        }
+        const r = await api.gammaSet(reset ? [] : points!);
+        return { ok: true, ...r };
       },
     },
   ];

@@ -1,6 +1,6 @@
 {
   "name": "obsbot-mcp",
-  "version": "0.9.6",
+  "version": "0.10.0",
   "description": "Cross-platform MCP server for OBSBOT Tiny 2 (UVC) camera control",
   "mcpName": "io.github.lxman/obsbot-mcp",
   "license": "MIT",
@@ -46,12 +46,12 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "ws": "^8.22.1",
+    "ws": "^8.23.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
-    "@types/ws": "^8.18.1",
+    "@types/ws": "^8.18.2",
     "typescript": "^5.5.0",
     "vitest": "^4.1.10"
   },

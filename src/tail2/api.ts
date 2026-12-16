@@ -40,6 +40,10 @@ export interface Tail2Status {
   switch_portrait?: boolean;
   ai_mode?: string;
   zoom_ratio?: number;
+  digital_zoom?: boolean;
+  ptz_sync?: boolean;
+  only_me?: boolean;
+  tracking_settings?: Record<string, unknown>;
   roll_bias?: number;
   focus_mode?: string;
   auto_focus_mode?: string;
@@ -96,6 +100,163 @@ export class Tail2HttpError extends Error {
     super(`Tail 2 API ${path} failed with HTTP ${status}${body ? `: ${body}` : ""}`);
     this.name = "Tail2HttpError";
   }
+}
+
+export class Tail2UnsupportedError extends Error {
+  constructor(
+    readonly path: string,
+    reason: string,
+  ) {
+    super(`Tail 2 API ${path} is not supported on this camera/firmware: ${reason}`);
+    this.name = "Tail2UnsupportedError";
+  }
+}
+
+export const TAIL2_SHUTTER_TABLE: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 9, label: "1/8000" },
+  { value: 10, label: "1/6400" },
+  { value: 11, label: "1/5000" },
+  { value: 13, label: "1/3200" },
+  { value: 14, label: "1/2500" },
+  { value: 15, label: "1/2000" },
+  { value: 16, label: "1/1600" },
+  { value: 17, label: "1/1250" },
+  { value: 18, label: "1/1000" },
+  { value: 19, label: "1/800" },
+  { value: 20, label: "1/640" },
+  { value: 21, label: "1/500" },
+  { value: 22, label: "1/400" },
+  { value: 23, label: "1/320" },
+  { value: 24, label: "1/240" },
+  { value: 25, label: "1/200" },
+  { value: 26, label: "1/160" },
+  { value: 27, label: "1/120" },
+  { value: 28, label: "1/100" },
+  { value: 29, label: "1/80" },
+  { value: 30, label: "1/60" },
+  { value: 31, label: "1/50" },
+  { value: 32, label: "1/40" },
+  { value: 33, label: "1/30" },
+  { value: 34, label: "1/25" },
+  { value: 35, label: "1/20" },
+  { value: 36, label: "1/15" },
+  { value: 37, label: "1/12.5" },
+  { value: 38, label: "1/10" },
+  { value: 39, label: "1/8" },
+  { value: 40, label: "1/6.25" },
+  { value: 41, label: "1/5" },
+  { value: 42, label: "1/4" },
+  { value: 43, label: "1/3" },
+  { value: 44, label: "1/2.5" },
+  { value: 45, label: "1/2" },
+];
+
+export function shutterIndexToLabel(idx: number): string | undefined {
+  return TAIL2_SHUTTER_TABLE.find((e) => e.value === idx)?.label;
+}
+
+export function shutterLabelToIndex(label: string): number | undefined {
+  const norm = label.trim().replace(/\s+/g, "");
+  return TAIL2_SHUTTER_TABLE.find((e) => e.label === norm)?.value;
+}
+
+export const TAIL2_APERTURE_CODES = [170, 180, 200, 240, 280, 400, 560, 700] as const;
+
+export function apertureFToCode(f: number): number | undefined {
+  const code = Math.round(f * 100);
+  return (TAIL2_APERTURE_CODES as readonly number[]).includes(code) ? code : undefined;
+}
+
+export interface ImageExposureState {
+  auto: boolean;
+  mode: number;
+  is_iso_auto?: boolean;
+  is_shutter_auto?: boolean;
+  compensate: number;
+  iso_min: number;
+  iso_max: number;
+  shutter_max?: number;
+  shutter_value: number;
+  iso: number;
+  aperture_min?: number;
+  aperture_max?: number;
+  aperture?: number;
+}
+
+export interface TimecodeStatus {
+  tc_mode: number;
+  tc_df_mode: number;
+  tc_display: boolean;
+  tc_frame_cnt: number;
+  tc_rate_num: number;
+  tc_rate_den: number;
+  drop_flag: boolean;
+  support: boolean;
+}
+
+export interface TimecodeSyncStatus {
+  tc_sync_status: number;
+}
+
+export interface DeviceTime {
+  systime: string;
+}
+
+export const TIMECODE_SYNC_STATUS_NAMES: Record<number, string> = {
+  0: "idle",
+  1: "start",
+  2: "success",
+  3: "fail",
+  4: "stop",
+  5: "unsupported",
+  6: "device_fail",
+};
+
+export interface PtpConfig {
+  enable: boolean;
+  domain: number;
+  intf_mode: number;
+  ms_mode: number;
+  dbg_code?: number;
+}
+
+export interface PtpStatus {
+  state: number;
+  role: number;
+  progress: number;
+  intf_ip: string;
+  intf_type: number;
+  err_code: number;
+  offset?: number;
+  long_network_quality?: number;
+}
+
+export const PTP_MS_MODES = { auto: 0, prefer_slave: 1, prefer_master: 2 } as const;
+export const PTP_INTF_MODES = { auto: 0, wired: 1, wireless: 2 } as const;
+
+export const PTP_STATE_NAMES: Record<number, string> = {
+  0: "unknown",
+  1: "searching",
+  2: "syncing",
+  3: "locked",
+  4: "failed",
+};
+
+export const PTP_ROLE_NAMES: Record<number, string> = {
+  0: "unknown",
+  1: "slave",
+  2: "master",
+};
+
+export const PTP_INTF_TYPE_NAMES: Record<number, string> = {
+  0: "wired",
+  1: "wireless",
+};
+
+export interface GammaSetting {
+  mode: number;
+  lut_node_num: number;
+  lut_node: Array<{ lut_x: number; lut_y: number }>;
 }
 
 /**
@@ -203,6 +364,12 @@ export class Tail2Api {
       // instead of `{"code":200,"err_idx":0}` (measured 2026-11-05).
       const m = /^code:(\d+)\s*$/.exec(text);
       if (m) return { code: Number(m[1]), err_idx: 0 } as unknown as T;
+      if (path.startsWith("/camera/test/") && text.trimStart().startsWith("[USAGE]")) {
+        throw new Tail2UnsupportedError(
+          path,
+          "firmware returned camera_tools [USAGE] text instead of JSON (e.g. Tail 2 ADV 1.26.2.1)",
+        );
+      }
       // HTTP-level success but a body that isn't JSON: this is some OTHER
       // device's web server on that address, not a Tail 2. Same actionable
       // shape as unreachable — the fix is a different address, not a retry.
@@ -371,6 +538,31 @@ export class Tail2Api {
   /** Gimbal recenter (`POST ptz/reset`). Open-loop: the Tail 2 reports no live pose. */
   async recenter(): Promise<void> {
     await this.send("POST", "/camera/sdk/ptz/reset", {});
+  }
+
+  /** Native REST digital/hybrid zoom unlock on Tail 2 ADV (`POST /camera/sdk/ptz/digital_zoom`). */
+  digitalZoomSet(enable: boolean): Promise<void> {
+    return this.send("POST", "/camera/sdk/ptz/digital_zoom", { digital_enable: enable });
+  }
+
+  /** Read PTZ sync state from the WebSocket status push. */
+  async ptzSyncGet(): Promise<{ enable: boolean }> {
+    const st = await this.status();
+    return { enable: st.ptz_sync === true };
+  }
+
+  /** Enable or disable PTZ sync (`POST /camera/sdk/ptz/ptz_sync`) with WS readback. */
+  async ptzSyncSet(
+    enable: boolean,
+    verify: VerifyOpts = {},
+  ): Promise<{ settled: boolean; enable: boolean }> {
+    await this.send("POST", "/camera/sdk/ptz/ptz_sync", { ptz_sync_enable: enable });
+    const v = await this.verified(
+      () => this.status().catch((): Tail2Status => ({})),
+      (s) => s.ptz_sync === enable,
+      { attempts: 6, delayMs: 400, ...verify },
+    );
+    return { settled: v.settled, enable: v.value.ptz_sync === true };
   }
 
   // ---- power / sleep --------------------------------------------------------
@@ -771,6 +963,73 @@ export class Tail2Api {
     return { settled: v.settled, shutter: v.value.shutter };
   }
 
+  /** Read the unified exposure block from `GET /camera/sdk/image`. */
+  async imageExposureGet(): Promise<ImageExposureState> {
+    const img = await this.imageState();
+    const exp = img.exposure as ImageExposureState | undefined;
+    if (!exp || typeof exp !== "object") {
+      throw new Error("/camera/sdk/image reply missing exposure object");
+    }
+    return exp;
+  }
+
+  /**
+   * Update exposure via `POST /camera/sdk/image_exposure` (used on Tail 2 ADV
+   * where `/image/exposure/manual/*` 404s, and for aperture / iso_auto /
+   * shutter_auto). Merges patch over current `GET /camera/sdk/image` state.
+   */
+  async imageExposureSet(
+    patch: {
+      auto?: boolean;
+      mode?: number;
+      iso_auto?: boolean;
+      shutter_auto?: boolean;
+      compensate?: number;
+      iso_min?: number;
+      iso_max?: number;
+      shutter_value?: number;
+      iso?: number;
+      aperture?: number;
+    },
+    verify: VerifyOpts = {},
+  ): Promise<{ settled: boolean; exposure: ImageExposureState }> {
+    const cur = await this.imageExposureGet();
+    const payload: Record<string, unknown> = {
+      auto: patch.auto ?? cur.auto,
+      mode: patch.mode ?? cur.mode,
+      iso_auto: patch.iso_auto ?? cur.is_iso_auto ?? false,
+      shutter_auto: patch.shutter_auto ?? cur.is_shutter_auto ?? false,
+      compensate: patch.compensate ?? cur.compensate,
+      iso_min: patch.iso_min ?? cur.iso_min,
+      iso_max: patch.iso_max ?? cur.iso_max,
+      ...(cur.shutter_max !== undefined ? { shutter_max: cur.shutter_max } : {}),
+      shutter_value: patch.shutter_value ?? cur.shutter_value,
+      iso: patch.iso ?? cur.iso,
+      ...(patch.aperture !== undefined
+        ? { aperture: patch.aperture }
+        : cur.aperture !== undefined
+          ? { aperture: cur.aperture }
+          : {}),
+    };
+    await this.send("POST", "/camera/sdk/image_exposure", payload);
+    const v = await this.verified(
+      () => this.imageExposureGet(),
+      (r) =>
+        (patch.auto === undefined || r.auto === patch.auto) &&
+        (patch.mode === undefined || r.mode === patch.mode) &&
+        (patch.iso_auto === undefined || r.is_iso_auto === patch.iso_auto) &&
+        (patch.shutter_auto === undefined || r.is_shutter_auto === patch.shutter_auto) &&
+        (patch.compensate === undefined || Math.abs(r.compensate - patch.compensate) < 0.05) &&
+        (patch.iso_min === undefined || r.iso_min === patch.iso_min) &&
+        (patch.iso_max === undefined || r.iso_max === patch.iso_max) &&
+        (patch.shutter_value === undefined || r.shutter_value === patch.shutter_value) &&
+        (patch.iso === undefined || Math.abs(r.iso - patch.iso) < 1) &&
+        (patch.aperture === undefined || r.aperture === patch.aperture),
+      verify,
+    );
+    return { settled: v.settled, exposure: v.value };
+  }
+
   // ---- image style / hdr / white balance ---------------------------------------------
   //
   // style/<control> GETs return {mode, <control>} (the mode rides along);
@@ -939,7 +1198,7 @@ export class Tail2Api {
    * OVERWRITES it (unlike the Tiny 2's create-once slots).
    */
   private async presetOp(
-    operation: "set" | "call" | "delete" | "rename",
+    operation: "set" | "call" | "delete" | "rename" | "asInitialState",
     id: number,
     name?: string,
   ): Promise<void> {
@@ -1001,6 +1260,167 @@ export class Tail2Api {
       { attempts: 6, delayMs: 350, ...verify },
     );
     return { settled: v.settled, presets: v.value };
+  }
+
+  /** Set an occupied preset slot as the camera's initial boot pose (`operation: "asInitialState"`). */
+  async presetSetInitial(id: number): Promise<{ id: number; name: string }> {
+    const target = (await this.presetsGet()).find((p) => p.id === id);
+    if (!target) {
+      throw new Error(`preset slot ${id} is empty — save a preset before setting it as initial state`);
+    }
+    await this.presetOp("asInitialState", id, target.name);
+    return { id, name: target.name };
+  }
+
+  // ---- axis locks over REST (Tail 2 ADV) --------------------------------------
+
+  /** Read Pan Axis Lock (`GET /camera/sdk/ai/composition/verticaloffsetlock` per web UI). */
+  panAxisLockGet(): Promise<{ enable: boolean }> {
+    return this.req("GET", "/camera/sdk/ai/composition/verticaloffsetlock");
+  }
+
+  /** Set Pan Axis Lock (`PUT /camera/sdk/ai/composition/verticaloffsetlock`). */
+  panAxisLockSet(enable: boolean, verify: VerifyOpts = {}): Promise<{ settled: boolean; enable: boolean }> {
+    return this.boolSend("/camera/sdk/ai/composition/verticaloffsetlock", enable, verify);
+  }
+
+  /** Read Tilt Axis Lock (`GET /camera/sdk/ai/composition/horizontaloffsetlock` per web UI). */
+  tiltAxisLockGet(): Promise<{ enable: boolean }> {
+    return this.req("GET", "/camera/sdk/ai/composition/horizontaloffsetlock");
+  }
+
+  /** Set Tilt Axis Lock (`PUT /camera/sdk/ai/composition/horizontaloffsetlock`). */
+  tiltAxisLockSet(enable: boolean, verify: VerifyOpts = {}): Promise<{ settled: boolean; enable: boolean }> {
+    return this.boolSend("/camera/sdk/ai/composition/horizontaloffsetlock", enable, verify);
+  }
+
+  // ---- timecode & device time (Tail 2 ADV) ------------------------------------
+
+  timecodeStatusGet(): Promise<TimecodeStatus> {
+    return this.req("GET", "/camera/sdk/timecode/status");
+  }
+
+  timecodeSyncStatusGet(): Promise<TimecodeSyncStatus> {
+    return this.req("GET", "/camera/sdk/timecode/sync/status");
+  }
+
+  deviceTimeGet(): Promise<DeviceTime> {
+    return this.req("GET", "/camera/sdk/device/time");
+  }
+
+  async timecodeShowSet(
+    enable: boolean,
+    verify: VerifyOpts = {},
+  ): Promise<{ settled: boolean; tc_display: boolean }> {
+    await this.send("POST", "/camera/sdk/timecode/show", { enable });
+    const v = await this.verified(
+      () => this.timecodeStatusGet(),
+      (r) => r.tc_display === enable,
+      verify,
+    );
+    return { settled: v.settled, tc_display: v.value.tc_display };
+  }
+
+  async timecodeDfModeSet(
+    mode: "df" | "ndf",
+    verify: VerifyOpts = {},
+  ): Promise<{ settled: boolean; tc_df_mode: number }> {
+    const want = mode === "df" ? 0 : 1;
+    await this.send("POST", "/camera/sdk/timecode/dfmode", { mode: want });
+    const v = await this.verified(
+      () => this.timecodeStatusGet(),
+      (r) => r.tc_df_mode === want,
+      verify,
+    );
+    return { settled: v.settled, tc_df_mode: v.value.tc_df_mode };
+  }
+
+  timecodeReset(): Promise<void> {
+    return this.send("POST", "/camera/sdk/timecode/reset", {});
+  }
+
+  timecodeSyncExternal(): Promise<void> {
+    return this.send("POST", "/camera/sdk/timecode/sync", {});
+  }
+
+  timecodeSyncSystem(): Promise<void> {
+    return this.send("POST", "/camera/sdk/timecode/syncsys", {});
+  }
+
+  // ---- PTP multi-camera sync (Tail 2 ADV) -------------------------------------
+
+  ptpConfigGet(): Promise<PtpConfig> {
+    return this.req("GET", "/camera/sdk/ptp/config");
+  }
+
+  ptpStatusGet(): Promise<PtpStatus> {
+    return this.req("GET", "/camera/sdk/ptp/status");
+  }
+
+  async ptpEnableSet(
+    enable: boolean,
+    verify: VerifyOpts = {},
+  ): Promise<{ settled: boolean; enable: boolean }> {
+    await this.send("POST", "/camera/sdk/ptp/enable", { value: enable });
+    const v = await this.verified(() => this.ptpConfigGet(), (r) => r.enable === enable, verify);
+    return { settled: v.settled, enable: v.value.enable };
+  }
+
+  async ptpDomainSet(
+    domain: number,
+    verify: VerifyOpts = {},
+  ): Promise<{ settled: boolean; domain: number }> {
+    await this.send("POST", "/camera/sdk/ptp/domain", { value: domain });
+    const v = await this.verified(() => this.ptpConfigGet(), (r) => r.domain === domain, verify);
+    return { settled: v.settled, domain: v.value.domain };
+  }
+
+  async ptpMsModeSet(
+    mode: "auto" | "prefer_slave" | "prefer_master",
+    verify: VerifyOpts = {},
+  ): Promise<{ settled: boolean; ms_mode: number }> {
+    const want = PTP_MS_MODES[mode];
+    await this.send("POST", "/camera/sdk/ptp/ms_mode", { value: want });
+    const v = await this.verified(() => this.ptpConfigGet(), (r) => r.ms_mode === want, verify);
+    return { settled: v.settled, ms_mode: v.value.ms_mode };
+  }
+
+  async ptpInterfaceModeSet(
+    mode: "auto" | "wired" | "wireless",
+    verify: VerifyOpts = {},
+  ): Promise<{ settled: boolean; intf_mode: number }> {
+    const want = PTP_INTF_MODES[mode];
+    await this.send("POST", "/camera/sdk/ptp/intf_mode", { value: want });
+    const v = await this.verified(() => this.ptpConfigGet(), (r) => r.intf_mode === want, verify);
+    return { settled: v.settled, intf_mode: v.value.intf_mode };
+  }
+
+  // ---- gamma LUT curve (Tail 2 ADV) -------------------------------------------
+
+  async gammaGet(): Promise<GammaSetting> {
+    const img = await this.imageState();
+    const g = img.gamma_setting as GammaSetting | undefined;
+    return g ?? { mode: 0, lut_node_num: 0, lut_node: [] };
+  }
+
+  async gammaSet(
+    points: Array<{ x: number; y: number }>,
+    verify: VerifyOpts = {},
+  ): Promise<{ settled: boolean; gamma: GammaSetting }> {
+    const sorted = [...points].sort((a, b) => a.x - b.x);
+    const lut_node = sorted.map((p) => ({ lut_x: p.x, lut_y: p.y }));
+    const wantMode = lut_node.length > 0 ? 1 : 0;
+    await this.send("POST", "/camera/sdk/image_gamma", {
+      mode: wantMode,
+      lut_node_num: lut_node.length,
+      lut_node,
+    });
+    const v = await this.verified(
+      () => this.gammaGet(),
+      (g) => g.mode === wantMode && g.lut_node_num === lut_node.length,
+      verify,
+    );
+    return { settled: v.settled, gamma: v.value };
   }
 
   // ---- 2026-10-01 probe batch (GETs measured live; writes no-op-verified) --------

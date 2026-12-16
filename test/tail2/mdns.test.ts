@@ -63,6 +63,24 @@ describe("parseTail2Announcement", () => {
       mac: "10:a5:62:bc:3c:bc",
       name: "Tail 2_bc3cbc",
       hosts: ["192.168.0.132", "192.168.55.222"], // wired before wireless; src already known
+      altMacs: ["10:a5:62:bc:3c:ba"],
+    });
+  });
+
+  it("extracts wifi_mac as primary MAC and ble_mac as altMac on Tail 2 ADV announcements", () => {
+    const advNet =
+      `{"wired_ip":"192.168.0.132","wireless_ip":"192.168.236.1","wifi_mode":"ap",` +
+      `"wifi_mac":"1c:c8:c1:31:ff:76"}`;
+    const advDev =
+      `{"device_name":"5461696c2032204144565f333166663736","ble_mac":"1c:c8:c1:31:ff:77"}`;
+    const advSn = `{"device_type":1,"product_type":8}`;
+    const p = packet([record(REMO_NAME, 16, txt([advNet, advDev, advSn]))]);
+    const a = parseTail2Announcement(p, "192.168.0.132");
+    expect(a).toEqual({
+      mac: "1c:c8:c1:31:ff:76",
+      name: "Tail 2 ADV_31ff76",
+      hosts: ["192.168.0.132", "192.168.236.1"],
+      altMacs: ["1c:c8:c1:31:ff:77"],
     });
   });
 
@@ -71,7 +89,12 @@ describe("parseTail2Announcement", () => {
       .replace('"wireless_ip":"192.168.55.222"', '"wireless_ip":"0.0.0.0"');
     const p = packet([record(REMO_NAME, 16, txt([net, DEV_JSON]))]);
     const a = parseTail2Announcement(p, "10.1.2.3");
-    expect(a).toEqual({ mac: "10:a5:62:bc:3c:bc", name: "Tail 2_bc3cbc", hosts: ["10.1.2.3"] });
+    expect(a).toEqual({
+      mac: "10:a5:62:bc:3c:bc",
+      name: "Tail 2_bc3cbc",
+      hosts: ["10.1.2.3"],
+      altMacs: ["10:a5:62:bc:3c:ba"],
+    });
   });
 
   it("skips questions before the answers", () => {

@@ -4,7 +4,7 @@ import { join as pathJoin } from "node:path";
 import { tmpdir } from "node:os";
 import { createTail2Tools } from "../../src/tail2/tools.js";
 import { Tail2Registry } from "../../src/tail2/registry.js";
-import type { Tail2Api } from "../../src/tail2/api.js";
+import { Tail2HttpError, Tail2UnsupportedError, type Tail2Api } from "../../src/tail2/api.js";
 
 /**
  * Tool-layer tests against a state-driven fake Tail2Api: the fake records
@@ -16,7 +16,7 @@ import type { Tail2Api } from "../../src/tail2/api.js";
 
 interface FakeTail2 {
   api: Tail2Api;
-  calls: { zoom?: [number, number]; aiMode?: string; trackSpeed?: string; rollBias?: number; portrait?: boolean; recenter?: boolean; powerOn?: boolean; presetSave?: [number, string]; presetCall?: number; presetDelete?: number; presetRename?: [number, string]; srtEnabled?: boolean; ndiEnabled?: boolean; gimbalSpeed?: [number, number, number]; gimbalStop?: boolean; gimbalInvert?: boolean; gimbalPose?: { yaw: number; pitch: number; roll: number; ratio: number }; tapTarget?: [number, number]; zoomType?: string; presetSpeed?: number; usbMode?: string; antiFlicker?: string; afTrack?: string; isoRange?: { isomin: number; isomax: number } };
+  calls: { zoom?: [number, number]; aiMode?: string; trackSpeed?: string; rollBias?: number; portrait?: boolean; recenter?: boolean; powerOn?: boolean; presetSave?: [number, string]; presetCall?: number; presetDelete?: number; presetRename?: [number, string]; presetInitial?: number; srtEnabled?: boolean; ndiEnabled?: boolean; gimbalSpeed?: [number, number, number]; gimbalStop?: boolean; gimbalInvert?: boolean; gimbalPose?: { yaw: number; pitch: number; roll: number; ratio: number }; tapTarget?: [number, number]; zoomType?: string; presetSpeed?: number; usbMode?: string; antiFlicker?: string; afTrack?: string; isoRange?: { isomin: number; isomax: number }; digitalZoom?: boolean; ptzSync?: boolean; panLock?: boolean; tiltLock?: boolean };
   /** State for the 2026-09-30 vendor-doc surface (record/focus/exposure/image/stream/audio). */
   st: {
     recording: boolean;
@@ -38,6 +38,19 @@ interface FakeTail2 {
     onlyMe: boolean;
     volume: number;
     audioMute: boolean;
+    digitalZoom: boolean;
+    ptzSync: boolean;
+    panLock: boolean;
+    tiltLock: boolean;
+    isoAuto: boolean;
+    shutterAuto: boolean;
+    shutterValue: number;
+    aperture: number;
+    gamma: { mode: number; lut_node_num: number; lut_node: Array<{ lut_x: number; lut_y: number }> };
+    tcDisplay: boolean;
+    tcDfMode: number;
+    tcActions: string[];
+    ptpConfig: { enable: boolean; domain: number; intf_mode: number; ms_mode: number };
   };
   /** When false, readbacks never reflect writes - everything settles:false. */
   letWritesLand: boolean;
@@ -68,6 +81,19 @@ const makeFake = (): FakeTail2 => {
       onlyMe: true,
       volume: 50,
       audioMute: true,
+      digitalZoom: true,
+      ptzSync: false,
+      panLock: false,
+      tiltLock: false,
+      isoAuto: false,
+      shutterAuto: false,
+      shutterValue: 32,
+      aperture: 170,
+      gamma: { mode: 0, lut_node_num: 0, lut_node: [] },
+      tcDisplay: false,
+      tcDfMode: 0,
+      tcActions: [],
+      ptpConfig: { enable: false, domain: 0, intf_mode: 0, ms_mode: 0 },
     },
   };
   const landed = <T>(v: T): T => {
@@ -87,13 +113,41 @@ const makeFake = (): FakeTail2 => {
         power_on: true,
         switch_portrait: f.calls.portrait ?? false,
         zoom_ratio: 2,
+        digital_zoom: f.st.digitalZoom,
+        ptz_sync: f.st.ptzSync,
+        only_me: f.st.onlyMe,
         ai_mode: "humanTrackingSingleMode",
         ndi: { enable: f.calls.ndiEnabled ?? true },
         srt: { enable: f.calls.srtEnabled ?? true },
+        tracking_settings: {
+          horizontalSpeed: 5,
+          verticalSpeed: 5,
+          PanAxisLock: f.st.panLock,
+          TiltAxisLock: f.st.tiltLock,
+          horizontal_auto: false,
+          vertical_auto: false,
+        },
       }),
     ranges: async () => landed({ zoom: { zoom_min: 1, zoom_max: 12 } }),
     networkConfig: async () => landed({ ndi_enable: true }),
-    imageState: async () => landed({}),
+    imageState: async () =>
+      landed({
+        exposure: {
+          auto: f.st.exposureMode === "auto",
+          mode: f.st.exposureAutoMode === "face" ? 1 : 0,
+          is_iso_auto: f.st.isoAuto,
+          is_shutter_auto: f.st.shutterAuto,
+          compensate: f.st.evbias,
+          iso_min: 100,
+          iso_max: 6400,
+          shutter_value: f.st.shutterValue,
+          iso: f.st.iso,
+          aperture_min: 170,
+          aperture_max: 700,
+          aperture: f.st.aperture,
+        },
+        gamma_setting: f.st.gamma,
+      }),
     zoomGet: async () => landed({ ratio: f.calls.zoom?.[0] ?? 2 }),
     zoomSet: async (ratio: number, speed: number) => {
       f.calls.zoom = [ratio, speed];
@@ -145,6 +199,135 @@ const makeFake = (): FakeTail2 => {
     presetRename: async (id: number, name: string) => {
       f.calls.presetRename = [id, name];
       return landed({ settled: true, presets: saved() });
+    },
+    presetSetInitial: async (id: number) => {
+      const target = saved().find((p) => p.id === id);
+      if (!target) throw new Error(`preset slot ${id} is empty`);
+      f.calls.presetInitial = id;
+      return { id, name: target.name };
+    },
+    digitalZoomSet: async (enable: boolean) => {
+      f.calls.digitalZoom = enable;
+      f.st.digitalZoom = enable;
+    },
+    ptzSyncGet: async () => landed({ enable: f.st.ptzSync }),
+    ptzSyncSet: async (enable: boolean) => {
+      f.calls.ptzSync = enable;
+      f.st.ptzSync = enable;
+      return landed({ settled: true, enable });
+    },
+    panAxisLockGet: async () => landed({ enable: f.st.panLock }),
+    panAxisLockSet: async (enable: boolean) => {
+      f.calls.panLock = enable;
+      f.st.panLock = enable;
+      return landed({ settled: true, enable });
+    },
+    tiltAxisLockGet: async () => landed({ enable: f.st.tiltLock }),
+    tiltAxisLockSet: async (enable: boolean) => {
+      f.calls.tiltLock = enable;
+      f.st.tiltLock = enable;
+      return landed({ settled: true, enable });
+    },
+    imageExposureGet: async () =>
+      landed({
+        auto: f.st.exposureMode === "auto",
+        mode: f.st.exposureAutoMode === "face" ? 1 : 0,
+        is_iso_auto: f.st.isoAuto,
+        is_shutter_auto: f.st.shutterAuto,
+        compensate: f.st.evbias,
+        iso_min: 100,
+        iso_max: 6400,
+        shutter_value: f.st.shutterValue,
+        iso: f.st.iso,
+        aperture_min: 170,
+        aperture_max: 700,
+        aperture: f.st.aperture,
+      }),
+    imageExposureSet: async (patch: Record<string, unknown>) => {
+      if (typeof patch.auto === "boolean") f.st.exposureMode = patch.auto ? "auto" : "manual";
+      if (typeof patch.mode === "number") f.st.exposureAutoMode = patch.mode === 1 ? "face" : "global";
+      if (typeof patch.iso_auto === "boolean") f.st.isoAuto = patch.iso_auto;
+      if (typeof patch.shutter_auto === "boolean") f.st.shutterAuto = patch.shutter_auto;
+      if (typeof patch.compensate === "number") f.st.evbias = patch.compensate;
+      if (typeof patch.shutter_value === "number") f.st.shutterValue = patch.shutter_value;
+      if (typeof patch.iso === "number") f.st.iso = patch.iso;
+      if (typeof patch.aperture === "number") f.st.aperture = patch.aperture;
+      return landed({
+        settled: true,
+        exposure: {
+          auto: f.st.exposureMode === "auto",
+          mode: f.st.exposureAutoMode === "face" ? 1 : 0,
+          is_iso_auto: f.st.isoAuto,
+          is_shutter_auto: f.st.shutterAuto,
+          compensate: f.st.evbias,
+          iso_min: 100,
+          iso_max: 6400,
+          shutter_value: f.st.shutterValue,
+          iso: f.st.iso,
+          aperture_min: 170,
+          aperture_max: 700,
+          aperture: f.st.aperture,
+        },
+      });
+    },
+    gammaGet: async () => landed(f.st.gamma),
+    gammaSet: async (points: Array<{ x: number; y: number }>) => {
+      const sorted = [...points].sort((a, b) => a.x - b.x);
+      f.st.gamma = {
+        mode: sorted.length > 0 ? 1 : 0,
+        lut_node_num: sorted.length,
+        lut_node: sorted.map((p) => ({ lut_x: p.x, lut_y: p.y })),
+      };
+      return landed({ settled: true, gamma: f.st.gamma });
+    },
+    timecodeStatusGet: async () =>
+      landed({
+        tc_mode: 0,
+        tc_df_mode: f.st.tcDfMode,
+        tc_display: f.st.tcDisplay,
+        tc_frame_cnt: 100,
+        tc_rate_num: 30000,
+        tc_rate_den: 1000,
+        drop_flag: false,
+        support: true,
+      }),
+    timecodeSyncStatusGet: async () => landed({ tc_sync_status: 4 }),
+    deviceTimeGet: async () => landed({ systime: "2026-12-16 19:50:47.831945 UTC" }),
+    timecodeShowSet: async (enable: boolean) => {
+      f.st.tcDisplay = enable;
+      return landed({ settled: true, tc_display: enable });
+    },
+    timecodeDfModeSet: async (mode: "df" | "ndf") => {
+      f.st.tcDfMode = mode === "df" ? 0 : 1;
+      return landed({ settled: true, tc_df_mode: f.st.tcDfMode });
+    },
+    timecodeReset: async () => {
+      f.st.tcActions.push("reset");
+    },
+    timecodeSyncExternal: async () => {
+      f.st.tcActions.push("sync_external");
+    },
+    timecodeSyncSystem: async () => {
+      f.st.tcActions.push("sync_system");
+    },
+    ptpConfigGet: async () => landed(f.st.ptpConfig),
+    ptpStatusGet: async () =>
+      landed({ state: 0, role: 0, progress: 0, intf_ip: "0.0.0.0", intf_type: 0, err_code: 0 }),
+    ptpEnableSet: async (enable: boolean) => {
+      f.st.ptpConfig.enable = enable;
+      return landed({ settled: true, enable });
+    },
+    ptpDomainSet: async (domain: number) => {
+      f.st.ptpConfig.domain = domain;
+      return landed({ settled: true, domain });
+    },
+    ptpMsModeSet: async (mode: "auto" | "prefer_slave" | "prefer_master") => {
+      f.st.ptpConfig.ms_mode = mode === "auto" ? 0 : mode === "prefer_slave" ? 1 : 2;
+      return landed({ settled: true, ms_mode: f.st.ptpConfig.ms_mode });
+    },
+    ptpInterfaceModeSet: async (mode: "auto" | "wired" | "wireless") => {
+      f.st.ptpConfig.intf_mode = mode === "auto" ? 0 : mode === "wired" ? 1 : 2;
+      return landed({ settled: true, intf_mode: f.st.ptpConfig.intf_mode });
     },
     readPose: async () =>
       landed(f.calls.gimbalPose ?? { yaw: 0.4, pitch: 1.6, roll: 0, ratio: 2 }),
@@ -402,6 +585,11 @@ describe("tail2 tools", () => {
       "obsbot_tail2_zone_tracking",
       "obsbot_tail2_auto_zoom_speed",
       "obsbot_tail2_track_custom",
+      "obsbot_tail2_ptz_sync",
+      "obsbot_tail2_preset_set_initial",
+      "obsbot_tail2_timecode",
+      "obsbot_tail2_ptp",
+      "obsbot_tail2_gamma",
     ]) {
       expect(names).toContain(expected);
     }
@@ -427,8 +615,12 @@ describe("tail2 tools", () => {
     expect(r.ndi).toEqual({ enable: true });
   });
 
-  it("hybrid zoom synthesizes the frame, sends to the first host, and verifies by digital_enable readback", async () => {
+  it("hybrid zoom synthesizes the frame, sends to the first host, and verifies by digital_enable readback (UDP fallback)", async () => {
     const f = makeFake();
+    // Simulate original Tail 2 where REST digital_zoom returns 404.
+    (f.api as { digitalZoomSet: (e: boolean) => Promise<void> }).digitalZoomSet = async () => {
+      throw new Tail2HttpError(404, "/camera/sdk/ptz/digital_zoom", "");
+    };
     const reg = await seededRegistry(f);
     // Readback state the fake serves: starts enabled, flips when written.
     let digitalEnable = true;
@@ -439,14 +631,15 @@ describe("tail2 tools", () => {
       digitalEnable = frame[25] === 0x01;
     });
     const t = tool(tools, "obsbot_tail2_hybrid_zoom");
-    const on = (await t.handler({ enabled: true })) as { ok: boolean; enabled: boolean; settled: boolean };
+    const on = (await t.handler({ enabled: true })) as { ok: boolean; enabled: boolean; settled: boolean; transport: string };
     const off = (await t.handler({ enabled: false, camera: "aa:aa:aa:aa:aa:aa" })) as {
       ok: boolean;
       enabled: boolean;
       settled: boolean;
+      transport: string;
     };
-    expect(on).toMatchObject({ ok: true, enabled: true, settled: true });
-    expect(off).toMatchObject({ ok: true, enabled: false, settled: true });
+    expect(on).toMatchObject({ ok: true, enabled: true, settled: true, transport: "udp" });
+    expect(off).toMatchObject({ ok: true, enabled: false, settled: true, transport: "udp" });
     // Both writes went to the registry entry's first host, frames in order.
     expect(sent.map((s) => s.host)).toEqual(["192.168.0.10", "192.168.0.10"]);
     expect(sent[0]!.frame.subarray(0, 2)).toEqual(Buffer.from([0xaa, 0x25]));
@@ -456,8 +649,29 @@ describe("tail2 tools", () => {
     expect(sent[1]!.frame[25]).toBe(0x00);
   });
 
+  it("hybrid zoom uses REST digital_zoom + WS status readback on Tail 2 ADV", async () => {
+    const f = makeFake();
+    const reg = await seededRegistry(f);
+    const sent: Array<{ host: string; frame: Buffer }> = [];
+    const tools = createTail2Tools(reg, undefined, async (host, frame) => {
+      sent.push({ host, frame });
+    });
+    const r = (await tool(tools, "obsbot_tail2_hybrid_zoom").handler({ enabled: false })) as {
+      ok: boolean;
+      enabled: boolean;
+      settled: boolean;
+      transport: string;
+    };
+    expect(r).toMatchObject({ ok: true, enabled: false, settled: true, transport: "rest" });
+    expect(f.calls.digitalZoom).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
+
   it("hybrid zoom reports settled:false when the readback never agrees (write still sent)", async () => {
     const f = makeFake();
+    (f.api as { digitalZoomSet: (e: boolean) => Promise<void> }).digitalZoomSet = async () => {
+      throw new Tail2HttpError(404, "/camera/sdk/ptz/digital_zoom", "");
+    };
     const reg = await seededRegistry(f);
     (f.api as { hybridZoomEnabled: () => Promise<boolean | undefined> }).hybridZoomEnabled = async () => false;
     const sent: Array<{ host: string; frame: Buffer }> = [];
@@ -492,7 +706,8 @@ describe("tail2 tools", () => {
     expect(await call("obsbot_tail2_preset_speed", { speed: 3 })).toMatchObject({ ok: true, speed: 3 });
     expect(await call("obsbot_tail2_usb_mode", { mode: "uvc" })).toMatchObject({ ok: true, mode: "uvc" });
     expect(await call("obsbot_tail2_antiflicker", { mode: "50hz" })).toMatchObject({ ok: true, mode: "50hz" });
-    expect(await call("obsbot_tail2_af_track", { mode: "front" })).toMatchObject({ ok: true, mode: "front" });
+    expect(await call("obsbot_tail2_af_track", { mode: "front" })).toMatchObject({ ok: true, mode: "foreground" });
+    expect(await call("obsbot_tail2_af_track", { mode: "foreground" })).toMatchObject({ ok: true, mode: "foreground" });
     // ISO range: one-sided writes keep the current other bound.
     await call("obsbot_tail2_iso_range", { min: 200 });
     expect(f.calls.isoRange).toEqual({ isomin: 200, isomax: 6400 });
@@ -581,10 +796,14 @@ describe("tail2 tools", () => {
     expect(f.calls.zoom).toEqual([2, 5]);
   });
 
-  it("zoom rejects out-of-range ratios at the schema", async () => {
+  it("zoom rejects out-of-range ratios at the schema and accepts up to 40x", async () => {
     const f = makeFake();
     const tools = createTail2Tools(await seededRegistry(f));
-    await expect(tool(tools, "obsbot_tail2_zoom").handler({ ratio: 12.5 })).rejects.toThrow();
+    await expect(tool(tools, "obsbot_tail2_zoom").handler({ ratio: 40 })).resolves.toMatchObject({
+      ok: true,
+      ratio: 40,
+    });
+    await expect(tool(tools, "obsbot_tail2_zoom").handler({ ratio: 40.5 })).rejects.toThrow();
     await expect(tool(tools, "obsbot_tail2_zoom").handler({ ratio: 0.5 })).rejects.toThrow();
   });
 
@@ -968,5 +1187,145 @@ describe("tail2 tools", () => {
     const tools = createTail2Tools(await seededRegistry(f));
     await expect(tool(tools, "obsbot_tail2_preset_save").handler({ slot: 4 })).rejects.toThrow();
     await expect(tool(tools, "obsbot_tail2_preset_recall").handler({ slot: 0 })).rejects.toThrow();
+  });
+
+  it("live_status falls back to status + imageState when /camera/test/status is unsupported", async () => {
+    const f = makeFake();
+    (f.api as { liveStatus: () => Promise<Record<string, unknown>> }).liveStatus = async () => {
+      throw new Tail2UnsupportedError("/camera/test/status", "usage text");
+    };
+    const tools = createTail2Tools(await seededRegistry(f));
+    const r = (await tool(tools, "obsbot_tail2_live_status").handler({})) as Record<string, unknown>;
+    expect(r).toMatchObject({
+      supported: false,
+      source: "fallback",
+      zoom: { hybridDigitalEnable: true, settingCurrent: 2 },
+      exposureRuntime: { shutter: "1/40", iso: 894, aperture: "F1.7" },
+    });
+  });
+
+  it("exposure supports Tail 2 ADV 404 fallback, aperture, isoAuto, shutterAuto, and decimal shutters", async () => {
+    const f = makeFake();
+    f.api.exposureIsoGet = async () => {
+      throw new Tail2HttpError(404, "/camera/sdk/image/exposure/manual/iso", "");
+    };
+    f.api.exposureIsoSet = async () => {
+      throw new Tail2HttpError(404, "/camera/sdk/image/exposure/manual/iso", "");
+    };
+    f.api.exposureShutterGet = async () => {
+      throw new Tail2HttpError(404, "/camera/sdk/image/exposure/manual/shuttertime", "");
+    };
+    f.api.exposureShutterSet = async () => {
+      throw new Tail2HttpError(404, "/camera/sdk/image/exposure/manual/shuttertime", "");
+    };
+    const tools = createTail2Tools(await seededRegistry(f));
+    const r = (await tool(tools, "obsbot_tail2_exposure").handler({
+      mode: "manual",
+      iso: 400,
+      shutter: "1/12.5",
+      aperture: 2.8,
+      isoAuto: false,
+      shutterAuto: false,
+    })) as Record<string, unknown>;
+    expect(r).toMatchObject({
+      mode: "manual",
+      iso: 400,
+      shutter: "1/12.5",
+      aperture: 2.8,
+      isoAuto: false,
+      shutterAuto: false,
+    });
+    await expect(tool(tools, "obsbot_tail2_exposure").handler({ aperture: 3.3 })).rejects.toThrow(/unsupported aperture/);
+  });
+
+  it("only_me falls back to WS status on read 404 and fails clearly on write 404", async () => {
+    const f = makeFake();
+    f.st.onlyMe = false;
+    f.api.onlyMeGet = async () => {
+      throw new Tail2HttpError(404, "/camera/sdk/ai/human/onlyme", "");
+    };
+    f.api.onlyMeSet = async () => {
+      throw new Tail2HttpError(404, "/camera/sdk/ai/human/onlyme", "");
+    };
+    const tools = createTail2Tools(await seededRegistry(f));
+    expect(await tool(tools, "obsbot_tail2_only_me").handler({})).toMatchObject({
+      enable: false,
+      readOnly: true,
+    });
+    await expect(tool(tools, "obsbot_tail2_only_me").handler({ enabled: true })).rejects.toThrow(/404/);
+  });
+
+  it("stream_config accepts 120fps and drop-frame resolutions", async () => {
+    const f = makeFake();
+    const tools = createTail2Tools(await seededRegistry(f));
+    await expect(
+      tool(tools, "obsbot_tail2_stream_config").handler({ resolution: "1920X1080P120" }),
+    ).resolves.toMatchObject({ ok: true });
+    await expect(
+      tool(tools, "obsbot_tail2_stream_config").handler({ resolution: "3840X2160P59D94" }),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  it("track_custom supports REST panLock and tiltLock on Tail 2 ADV", async () => {
+    const f = makeFake();
+    const tools = createTail2Tools(await seededRegistry(f));
+    const r = (await tool(tools, "obsbot_tail2_track_custom").handler({
+      panLock: true,
+      tiltLock: true,
+    })) as Record<string, unknown>;
+    expect(r).toMatchObject({
+      ok: true,
+      panLock: { settled: true, enable: true },
+      tiltLock: { settled: true, enable: true },
+      readback: { panLock: true, tiltLock: true },
+    });
+  });
+
+  it("Tail 2 ADV new tools (ptz_sync, preset_set_initial, timecode, ptp, gamma) work end to end", async () => {
+    const f = makeFake();
+    const tools = createTail2Tools(await seededRegistry(f));
+    const call = (name: string, args: unknown) => tool(tools, name).handler(args);
+
+    expect(await call("obsbot_tail2_ptz_sync", {})).toEqual({ enable: false });
+    expect(await call("obsbot_tail2_ptz_sync", { enable: true })).toMatchObject({ ok: true, settled: true, enable: true });
+
+    expect(await call("obsbot_tail2_preset_set_initial", { slot: 1 })).toEqual({ ok: true, slot: 1, name: "Default" });
+    expect(f.calls.presetInitial).toBe(0);
+
+    const tc = (await call("obsbot_tail2_timecode", {
+      display: true,
+      dropFrame: "ndf",
+      action: "sync_system",
+    })) as Record<string, unknown>;
+    expect(tc).toMatchObject({ ok: true, dfMode: "ndf", syncStatus: 4, syncStatusName: "stop" });
+    expect(f.st.tcActions).toEqual(["sync_system"]);
+
+    const ptp = (await call("obsbot_tail2_ptp", {
+      enabled: true,
+      domain: 3,
+      msMode: "prefer_master",
+      interfaceMode: "wired",
+    })) as Record<string, unknown>;
+    expect(ptp).toMatchObject({
+      ok: true,
+      config: { enabled: true, domain: 3, msMode: "prefer_master", interfaceMode: "wired" },
+      status: { stateName: "unknown", roleName: "unknown", interfaceType: "wired" },
+    });
+
+    const g = (await call("obsbot_tail2_gamma", {
+      points: [{ x: 0, y: 0 }, { x: 128, y: 150 }, { x: 255, y: 255 }],
+    })) as Record<string, unknown>;
+    expect(g).toMatchObject({
+      ok: true,
+      settled: true,
+      gamma: { mode: 1, lut_node_num: 3 },
+    });
+    expect(await call("obsbot_tail2_gamma", { reset: true })).toMatchObject({
+      ok: true,
+      gamma: { mode: 0, lut_node_num: 0, lut_node: [] },
+    });
+    await expect(
+      call("obsbot_tail2_gamma", { reset: true, points: [{ x: 0, y: 0 }] }),
+    ).rejects.toThrow(/not both/);
   });
 });

@@ -32,8 +32,12 @@ export interface Tail2Entry {
   name: string;
   /** Every host this camera has answered on (wired and wireless IPs). */
   hosts: string[];
+  /** Alternate MACs (e.g. ble_mac vs wifi_mac) that resolve to this camera. */
+  altMacs?: string[];
   api: Tail2Api;
 }
+
+const MAC_RE = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/;
 
 /** Mirrors DeviceManager's contract: same shapes, same caller expectations. */
 export class AmbiguousTail2Error extends Error {
@@ -133,40 +137,72 @@ export class Tail2Registry {
 
   /**
    * Merge an identified `(mac, name, hosts)` into `byMac`, upgrading any
-   * host-placeholder entry that was created while the camera was sleeping.
+   * host-placeholder entry that was created while the camera was sleeping and
+   * preserving alternate MAC aliases (such as ble_mac vs wifi_mac).
    */
   private upsertIdentified(
     mac: string,
     name: string,
     hosts: string[],
     api?: Tail2Api,
+    altMacs: string[] = [],
   ): Tail2Entry {
-    let existing = this.byMac.get(mac);
-    // Reap any sleeping-host placeholder entries whose host belongs to this camera.
-    for (const [key, e] of this.byMac.entries()) {
-      if (key === mac) continue;
-      if (hosts.some((h) => h.toLowerCase() === key || e.hosts.some((eh) => eh.toLowerCase() === h.toLowerCase()))) {
+    const primaryMac = mac.toLowerCase();
+    const incomingMacs = new Set<string>([
+      primaryMac,
+      ...altMacs.map((m) => m.toLowerCase()).filter((m) => MAC_RE.test(m) && m !== primaryMac),
+    ]);
+
+    let existing = this.byMac.get(primaryMac);
+    const mergedAltMacs = new Set<string>(
+      [...(existing?.altMacs ?? []), ...incomingMacs].filter((m) => m !== primaryMac),
+    );
+
+    // Reap any sleeping-host placeholder or alias-MAC entries belonging to this camera.
+    for (const [key, e] of [...this.byMac.entries()]) {
+      if (key === primaryMac) continue;
+      const keyLower = key.toLowerCase();
+      const macMatch =
+        incomingMacs.has(keyLower) ||
+        (e.altMacs ?? []).some((am) => incomingMacs.has(am.toLowerCase()));
+      const hostMatch = hosts.some(
+        (h) => h.toLowerCase() === keyLower || e.hosts.some((eh) => eh.toLowerCase() === h.toLowerCase()),
+      );
+      if (macMatch || hostMatch) {
         this.byMac.delete(key);
-        if (!existing) existing = e;
-        else {
+        if (MAC_RE.test(e.mac.toLowerCase()) && e.mac.toLowerCase() !== primaryMac) {
+          mergedAltMacs.add(e.mac.toLowerCase());
+        }
+        for (const am of e.altMacs ?? []) {
+          const lower = am.toLowerCase();
+          if (MAC_RE.test(lower) && lower !== primaryMac) mergedAltMacs.add(lower);
+        }
+        if (!existing) {
+          existing = e;
+        } else {
           for (const eh of e.hosts) if (!existing.hosts.includes(eh)) existing.hosts.push(eh);
         }
       }
     }
+
+    const finalAlts = [...mergedAltMacs].filter((m) => m !== primaryMac);
     if (existing) {
-      existing.mac = mac;
+      existing.mac = primaryMac;
       existing.name = name;
       for (const h of hosts) if (!existing.hosts.includes(h)) existing.hosts.push(h);
-      this.byMac.set(mac, existing);
+      if (finalAlts.length > 0) existing.altMacs = finalAlts;
+      else delete existing.altMacs;
+      this.byMac.set(primaryMac, existing);
       return existing;
     }
     const entry: Tail2Entry = {
-      mac,
+      mac: primaryMac,
       name,
       hosts: [...hosts],
-      api: api ?? this.makeApi(hosts[0] ?? mac),
+      ...(finalAlts.length > 0 ? { altMacs: finalAlts } : {}),
+      api: api ?? this.makeApi(hosts[0] ?? primaryMac),
     };
-    this.byMac.set(mac, entry);
+    this.byMac.set(primaryMac, entry);
     return entry;
   }
 
@@ -203,6 +239,7 @@ export class Tail2Registry {
     const want = camera.toLowerCase();
     for (const e of this.byMac.values()) {
       if (e.mac === want || e.name.toLowerCase() === want) return e;
+      if (e.altMacs?.includes(want)) return e;
       if (e.hosts.some((h) => h.toLowerCase() === want)) return e;
     }
     // Not registered — but if the selector IS a reachable host, register it.
@@ -230,7 +267,7 @@ export class Tail2Registry {
    * own AP subnet, 192.168.55.x, unroutable from here).
    */
   addAnnouncement(a: Tail2Announcement): Tail2Entry {
-    return this.upsertIdentified(a.mac.toLowerCase(), a.name, a.hosts);
+    return this.upsertIdentified(a.mac.toLowerCase(), a.name, a.hosts, undefined, a.altMacs ?? []);
   }
 
   /**

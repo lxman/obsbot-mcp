@@ -27,6 +27,8 @@ export interface Tail2Announcement {
   name: string;
   /** Wired first, then wireless, then the address the packet arrived from. */
   hosts: string[];
+  /** Additional MACs advertised in the digest (e.g. ble_mac when wifi_mac is primary, or vice versa). */
+  altMacs?: string[];
 }
 
 const GROUP = "224.0.0.251";
@@ -108,13 +110,15 @@ function txtStringsOf(buf: Buffer): string[] {
   return strings;
 }
 
+const tailHex = (m: string): string => m.replace(/:/g, "").slice(-6).toLowerCase();
+
 /**
  * Extract a Tail 2 announcement from one mDNS packet, or null for anything
  * else on the wire. Detection is by the digest's own shape — TXT strings that
- * JSON-parse into an object carrying a `ble_mac` (the registry's identity
- * MAC) plus a reachable IP — so other devices' mDNS traffic parses to nothing
- * and registers nothing. `srcIp` is where the packet came from; it becomes a
- * host of last resort and a live-reachability hint.
+ * JSON-parse into an object carrying a `ble_mac` or `wifi_mac` (the registry's
+ * identity MAC) plus a reachable IP — so other devices' mDNS traffic parses to
+ * nothing and registers nothing. `srcIp` is where the packet came from; it
+ * becomes a host of last resort and a live-reachability hint.
  */
 export function parseTail2Announcement(buf: Buffer, srcIp?: string): Tail2Announcement | null {
   const merged: Record<string, unknown> = {};
@@ -129,8 +133,11 @@ export function parseTail2Announcement(buf: Buffer, srcIp?: string): Tail2Announ
       // Someone else's TXT string that merely looks like JSON — ignore.
     }
   }
-  const mac = typeof merged.ble_mac === "string" ? merged.ble_mac.toLowerCase() : "";
-  if (!MAC_RE.test(mac)) return null;
+  const rawBle = typeof merged.ble_mac === "string" ? merged.ble_mac.toLowerCase() : "";
+  const rawWifi = typeof merged.wifi_mac === "string" ? merged.wifi_mac.toLowerCase() : "";
+  const bleMac = MAC_RE.test(rawBle) ? rawBle : "";
+  const wifiMac = MAC_RE.test(rawWifi) ? rawWifi : "";
+  if (!bleMac && !wifiMac) return null;
 
   const hosts: string[] = [];
   for (const h of [merged.wired_ip, merged.wireless_ip]) {
@@ -139,12 +146,27 @@ export function parseTail2Announcement(buf: Buffer, srcIp?: string): Tail2Announ
   if (srcIp && isUsefulHost(srcIp) && !hosts.includes(srcIp)) hosts.push(srcIp);
   if (hosts.length === 0) return null;
 
-  let name = mac;
+  let name = bleMac || wifiMac;
   if (typeof merged.device_name === "string" && /^[0-9a-f]+$/i.test(merged.device_name)) {
     const decoded = Buffer.from(merged.device_name, "hex").toString("utf8");
     if (decoded !== "") name = decoded;
   }
-  return { mac, name, hosts };
+
+  let mac: string;
+  const suffixMatch = /_([0-9a-f]{6})$/i.exec(name);
+  const suffix = suffixMatch ? suffixMatch[1]!.toLowerCase() : "";
+  if (suffix && wifiMac && tailHex(wifiMac) === suffix && (!bleMac || tailHex(bleMac) !== suffix)) {
+    mac = wifiMac;
+  } else if (suffix && bleMac && tailHex(bleMac) === suffix) {
+    mac = bleMac;
+  } else if (merged.product_type === 8 && wifiMac) {
+    mac = wifiMac;
+  } else {
+    mac = bleMac || wifiMac;
+  }
+
+  const altMacs = [bleMac, wifiMac].filter((m, idx, arr) => m !== "" && m !== mac && arr.indexOf(m) === idx);
+  return altMacs.length > 0 ? { mac, name, hosts, altMacs } : { mac, name, hosts };
 }
 
 /** Accumulates announcements across packets, keyed by MAC. Testable without
@@ -155,9 +177,25 @@ export function createAnnouncementCollector() {
     push(buf: Buffer, srcIp?: string): void {
       const a = parseTail2Announcement(buf, srcIp);
       if (!a) return;
-      const existing = byMac.get(a.mac);
+      const incomingMacs = [a.mac, ...(a.altMacs ?? [])];
+      let existing = byMac.get(a.mac);
+      if (!existing) {
+        for (const candidate of byMac.values()) {
+          const candidateMacs = [candidate.mac, ...(candidate.altMacs ?? [])];
+          if (incomingMacs.some((m) => candidateMacs.includes(m))) {
+            existing = candidate;
+            break;
+          }
+        }
+      }
       if (existing) {
         for (const h of a.hosts) if (!existing.hosts.includes(h)) existing.hosts.push(h);
+        const mergedAlts = [
+          ...(existing.altMacs ?? []),
+          ...(a.mac !== existing.mac ? [a.mac] : []),
+          ...(a.altMacs ?? []),
+        ].filter((m, idx, arr) => m !== existing!.mac && arr.indexOf(m) === idx);
+        if (mergedAlts.length > 0) existing.altMacs = mergedAlts;
       } else {
         byMac.set(a.mac, a);
       }
